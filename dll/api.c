@@ -1120,6 +1120,17 @@ static long api_PassThruIoctl(unsigned long ChannelID, unsigned long IoctlID,
 {
     dev_log("PassThruIoctl ch=%lu id=%lu", ChannelID, IoctlID);
     if (!g_open) return set_err(ERR_INVALID_DEVICE_ID, "PassThruIoctl: device not open");
+    if (IoctlID == VCX_IOCTL_VW_IGNITION_SENSE && ChannelID == DEVICE_ID) {
+        /* A device-level query: answered before the channel lookup, since the
+         * device handle and channel 1 share the value 1 and the answer must not
+         * depend on whether a channel happens to be open.  The buffers are
+         * logged, not read: their layout is unknown. */
+        dev_log("  ioctl 0x%04lX (VW ignition sense) on the device handle: no "
+                "ignition-sense input on this interface (input=%p output=%p)",
+                IoctlID, pInput, pOutput);
+        return set_err(ERR_NOT_SUPPORTED, "PassThruIoctl: ignition sense (0x%04lX) "
+                       "is not supported by this interface", IoctlID);
+    }
     if (IoctlID == J2534_IOCTL_READ_VBATT || IoctlID == J2534_IOCTL_READ_PROG_VOLTAGE) {
         if (ChannelID != DEVICE_ID)
             return set_err(ERR_INVALID_DEVICE_ID, "PassThruIoctl: bad device id");
@@ -1255,6 +1266,7 @@ static long api_PassThruIoctl(unsigned long ChannelID, unsigned long IoctlID,
         dev_five_baud_end(ChannelID, false);
         dev_log("  FIVE_BAUD_INIT ok: key bytes %02X %02X, measured sync baud %u",
                 m->data[1], m->data[2], baud);
+        dev_kline_keybytes(ChannelID, m->data[1], m->data[2], m->timestamp);
         output->BytePtr[0] = m->data[1];
         output->BytePtr[1] = m->data[2];
         output->NumOfBytes = 2;
@@ -1288,6 +1300,7 @@ static long api_PassThruIoctl(unsigned long ChannelID, unsigned long IoctlID,
         uint64_t generation;
         long clear_rc = dev_channel_clear_rx(ChannelID, &generation);
         if (clear_rc != STATUS_NOERROR) return set_err(clear_rc, "init: channel closed");
+        dev_kline_reset_timing(ChannelID);
         uint32_t sent_at_us = dev_host_us();
         long rc = send_uart_init(ChannelID, 0x04, input ? input->Data : NULL, pdu_len);
         if (rc < 0) return xfer_err("FAST_INIT");

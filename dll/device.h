@@ -109,6 +109,11 @@ long dev_repeat_stop(uint32_t channel, uint32_t id);
  * a failure, re-enables firmware periodics. Calls require dev_api_lock. */
 long dev_five_baud_begin(uint32_t wire_id, uint32_t *worst_ms);
 void dev_five_baud_end(uint32_t wire_id, bool failed);
+void dev_kline_reset_timing(uint32_t wire_id);
+/* A five-baud init returned these key bytes.  KW1281 (01 8A) on the ISO9141
+ * engine marks the channel: each later write logs its host turnaround, and
+ * with kw1281_skip_p3=1 in vcx_nano.ini asks the firmware to skip P3_MIN. */
+void dev_kline_keybytes(uint32_t wire_id, uint8_t kb1, uint8_t kb2, uint32_t init_stamp);
 /* Low 32 bits of the host QueryPerformanceCounter clock in microseconds: the
  * clock rx_msg_t.timestamp is taken from. */
 uint32_t dev_host_us(void);

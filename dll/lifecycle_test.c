@@ -27,6 +27,7 @@ static HANDLE init_sent;
 static bool inject_rx;
 static uint8_t periodic_wire[25], periodic_wire_chan;
 static int periodic_wire_len, periodic_enables, port_writes;
+static uint8_t last_port_frame[64]; static DWORD last_port_frame_len;
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); failures++; } } while (0)
 
 static DWORD WINAPI test_ini(LPCSTR section, LPCSTR key, LPCSTR fallback,
@@ -90,8 +91,10 @@ static DWORD WINAPI receive_during_write(LPVOID unused)
 static BOOL WINAPI test_write(HANDLE port, LPCVOID bytes, DWORD n,
                               LPDWORD written, LPOVERLAPPED overlapped)
 {
-    (void)port; (void)bytes; (void)overlapped;
+    (void)port; (void)overlapped;
     port_writes++;
+    last_port_frame_len = n < (DWORD)sizeof(last_port_frame) ? n : (DWORD)sizeof(last_port_frame);
+    memcpy(last_port_frame, bytes, last_port_frame_len);
     if (init_sent) SetEvent(init_sent);
     if (inject_rx) {
         rx_thread = CreateThread(NULL, 0, receive_during_write, NULL, 0, NULL);
@@ -483,6 +486,7 @@ static void link_loss_contract(void)
     CHECK(PassThruStartMsgFilter(1, J2534_PASS_FILTER, &mask, &pattern, NULL, &fid) ==
           ERR_DEVICE_NOT_CONNECTED);
     CHECK(PassThruStopMsgFilter(1, 1) == ERR_DEVICE_NOT_CONNECTED);
+    CHECK(PassThruIoctl(1, VCX_IOCTL_VW_IGNITION_SENSE, NULL, NULL) == ERR_DEVICE_NOT_CONNECTED);
     CHECK(PassThruReadVersion(1, version, version, version) == ERR_DEVICE_NOT_CONNECTED);
     CHECK(PassThruDisconnect(1) == ERR_DEVICE_NOT_CONNECTED);
     CHECK(PassThruOpen(NULL, &fid) == ERR_DEVICE_NOT_CONNECTED);
@@ -588,6 +592,13 @@ static void api_answers_contract(void)
 {
     char err[256];
     uint32_t id;
+    /* VW's ignition-sense IOCTL on the device handle: not supported, whether or
+     * not channel 1 (the same number) is open. */
+    reset_channel();
+    CHECK(PassThruIoctl(1, VCX_IOCTL_VW_IGNITION_SENSE, NULL, NULL) == ERR_NOT_SUPPORTED);
+    dev_channels_clear();
+    CHECK(PassThruIoctl(1, VCX_IOCTL_VW_IGNITION_SENSE, NULL, NULL) == ERR_NOT_SUPPORTED);
+    CHECK(PassThruGetLastError(err) == 0 && strstr(err, "ignition sense"));
     /* Return codes are J2534 errors regardless of where the failure occurred. */
     reset_channel();
     SCONFIG cfg[2] = {{J2534_CFG_LOOPBACK, 1}, {J2534_CFG_LOOPBACK, 7}};
@@ -614,6 +625,66 @@ static void api_answers_contract(void)
     CHECK(text && strstr(text, "param=0x03 value=1\n") && strstr(text, "param=0x03 value=7\n"));
     CHECK(text && strstr(text, "): 3 entries at ") && strstr(text, "10, unreadable\n"));
     free(text);
+    dev_channels_clear();
+}
+
+/* Host-run KW1281: the firmware flag word on a complement write carries
+ * skip-P3_MIN only on a marked channel and only with kw1281_skip_p3=1. */
+static uint32_t kline_write_flags(uint8_t byte)
+{
+    PASSTHRU_MSG msg = {0}; msg.ProtocolID = J2534_ISO9141;
+    msg.DataSize = 1; msg.Data[0] = byte;
+    unsigned long count = 1;
+    last_port_frame_len = 0;
+    CHECK(PassThruWriteMsgs(1, &msg, &count, 0) == 0);
+    /* delimiter, 80 01 <op> <ch>, then the body: flag word BE32, len BE16, data */
+    CHECK(last_port_frame_len >= 12 && last_port_frame[2] == 0x01);
+    return (uint32_t)last_port_frame[5] << 24 | (uint32_t)last_port_frame[6] << 16 |
+           (uint32_t)last_port_frame[7] << 8 | last_port_frame[8];
+}
+
+static void kw1281_contract(void)
+{
+    dev_channels_clear();
+    if (s_com == INVALID_HANDLE_VALUE) s_com = CreateEvent(NULL, FALSE, FALSE, NULL);
+    dev_session_clear_loss();
+    s_session_active = true; g_open = 1;
+    CHECK(dev_channel_add(1, J2534_ISO9141) != NULL);
+    s_uart_pin[0] = 7; s_uart_pin_refused[0] = false;
+    s_kw1281_skip_p3 = true;
+    CHECK(kline_write_flags(0x75) == 0);                 /* not KW1281 yet */
+    dev_kline_keybytes(1, 0x08, 0x94, 0);
+    CHECK(!s_kw1281[0] && kline_write_flags(0x75) == 0); /* ISO 9141-2 key bytes */
+    log_capture_begin();
+    dev_kline_keybytes(1, 0x01, 0x8A, 0);
+    CHECK(s_kw1281[0]);
+    CHECK(kline_write_flags(0x75) == VCX_FW_TX_SKIP_P3_MIN);
+    uint8_t ecu[11] = {0x80,0,0,0, 0,0,0,0, 0,1, 0x0F};  /* one ECU byte */
+    route_rx(0, ecu, sizeof(ecu), dev_host_us());
+    CHECK(s_kline_have_rx[0]);
+    CHECK(kline_write_flags(0xF0) == VCX_FW_TX_SKIP_P3_MIN);
+    s_kw1281_skip_p3 = false;
+    CHECK(kline_write_flags(0xF0) == 0);                 /* logged, flag word untouched */
+    char *text = log_capture_end();
+    CHECK(text && strstr(text, "key word 1281"));
+    CHECK(text && strstr(text, "kw1281 tx ch=0 len=1: no ECU frame since the init (skip P3_MIN=1)"));
+    CHECK(text && strstr(text, " us after the last ECU frame reached the host (skip P3_MIN=1)"));
+    CHECK(text && strstr(text, " us after the last ECU frame reached the host (skip P3_MIN=0)"));
+    free(text);
+    s_kw1281_skip_p3 = true;
+    CHECK(PassThruIoctl(1, J2534_IOCTL_FAST_INIT, NULL, NULL) == 0);
+    CHECK(!s_kw1281[0] && !s_kline_have_rx[0]);
+    CHECK(kline_write_flags(0x75) == 0);
+    /* A new five-baud init clears the mark until its key bytes are known. */
+    dev_kline_keybytes(1, 0x01, 0x8A, 0);
+    uint32_t worst = 0;
+    CHECK(dev_five_baud_begin(1, &worst) == 0 && !s_kw1281[0]);
+    CHECK(kline_write_flags(0x75) == 0);
+    /* First ECU byte can reach the reader before the init call marks KW1281. */
+    route_rx(0, ecu, sizeof(ecu), 1001);
+    dev_kline_keybytes(1, 0x01, 0x8A, 1000);
+    CHECK(s_kw1281[0] && s_kline_have_rx[0] && s_kline_last_rx_us[0] == 1001);
+    s_kw1281_skip_p3 = false;
     dev_channels_clear();
 }
 
@@ -798,6 +869,7 @@ int main(void)
     init_link_loss_contract(false);
     init_link_loss_contract(true);
     api_answers_contract();
+    kw1281_contract();
 
     /* Real thread contention: loopback -> TxDone -> ECU response. A write
      * failure must release the lock and must not synthesize confirmations. */

@@ -182,7 +182,8 @@ $lvlLine  = "; log_level=2   ; 1 = omit high-frequency read/write entry lines"
 $rxLine   = "; rx_log_every=1   ; log every Nth received frame"
 $repeatLine = "; repeat_reply_timeout_ms=300   ; no-reply repeat fallback, 50-5000 ms"
 $collapseLine = "; log_collapse=1   ; 0 = log every empty or dead-channel poll"
-"[device]`r`n$portLine`r`n$logLine`r`n$warmLine`r`n$hexLine`r`n$lvlLine`r`n$rxLine`r`n$repeatLine`r`n$collapseLine`r`n" | Set-Content -Path $ini -Encoding ascii
+$kwLine   = "; kw1281_skip_p3=0   ; 1 = experimental: skip P3_MIN on host-run KW1281 writes"
+"[device]`r`n$portLine`r`n$logLine`r`n$warmLine`r`n$hexLine`r`n$lvlLine`r`n$rxLine`r`n$repeatLine`r`n$collapseLine`r`n$kwLine`r`n" | Set-Content -Path $ini -Encoding ascii
 if ($Port) { Write-Host "pinned port: $Port" }
 if ($Log)  { New-Item -ItemType Directory -Force "$root\logs" | Out-Null; Write-Host "logging to: $logPath" }
 

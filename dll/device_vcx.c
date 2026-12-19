@@ -209,6 +209,20 @@ static dev_channel_t s_channels[DEV_MAX_CHANNELS];
  * (SET_CONFIG repin) must replay their firmware-param mappings alongside the
  * cached comm-params -- a fresh open resets every comm-param. */
 static uint32_t s_connect_flags[DEV_MAX_CHANNELS];
+/* KW1281 run on the host over the plain ISO9141 engine (the VW D-PDU API's
+ * MSP_KW1281_on_ISO_9141_2): every complement byte is a host write, and
+ * iso9141_write (0x08032858) holds each write until P3_MIN after the last bus
+ * byte unless the message flag word carries bit 18.  With the 55 ms default
+ * that alone reaches the ECU's complement timeout.  dev_kline_keybytes marks a
+ * channel whose five-baud init returned KW1281 key bytes; its writes then log
+ * the host turnaround, and kw1281_skip_p3=1 sets bit 18 on them.  Unproven on
+ * a vehicle: the P1_MAX wait (20 ms default) still applies. */
+#define VCX_FW_TX_SKIP_P3_MIN 0x00040000u
+#define VCX_FW_TX_INIT_FLAGS  0x0000000Cu   /* fast init (bit 2), five-baud (bit 3) */
+static bool        s_kw1281_skip_p3;
+static bool        s_kw1281[DEV_MAX_CHANNELS];           /* under s_chan */
+static bool        s_kline_have_rx[DEV_MAX_CHANNELS];    /* under s_chan */
+static uint32_t    s_kline_last_rx_us[DEV_MAX_CHANNELS]; /* under s_chan */
 static uint32_t    s_filter_seq[DEV_MAX_CHANNELS];
 static HANDLE      s_reader;
 static volatile LONG s_reader_run;
@@ -996,6 +1010,9 @@ void dev_init(HINSTANCE dll_module)
     if (ini_get("hex_max", v, sizeof(v))) s_hex_max = atoi(v);
     if (ini_get("log_level", v, sizeof(v))) s_log_level = atoi(v);
     if (ini_get("rx_log_every", v, sizeof(v))) s_rx_log_every = atoi(v);
+    s_kw1281_skip_p3 = false;
+    if (ini_get("kw1281_skip_p3", v, sizeof(v)))
+        s_kw1281_skip_p3 = strcmp(v, "0") && _stricmp(v, "off") && _stricmp(v, "false");
     s_log_collapse = true;
     if (ini_get("log_collapse", v, sizeof(v)))
         s_log_collapse = strcmp(v, "0") && _stricmp(v, "off") && _stricmp(v, "false");
@@ -1201,6 +1218,7 @@ dev_channel_t *dev_channel_add(uint32_t wire_id, uint32_t protocol)
     c->rx_event = ev ? ev : CreateEvent(NULL, FALSE, FALSE, NULL);
     s_filter_seq[i] = 0;
     memset(s_can_pass[i], 0, sizeof(s_can_pass[i]));
+    s_kw1281[i] = s_kline_have_rx[i] = false;
     LeaveCriticalSection(&s_chan);
     return c;
 }
@@ -1251,6 +1269,7 @@ static void chan_free_locked(dev_channel_t *c)
     size_t slot = (size_t)(c - s_channels);
     s_filt_n[slot] = 0;
     memset(s_can_pass[slot], 0, sizeof(s_can_pass[slot]));
+    s_kw1281[slot] = s_kline_have_rx[slot] = false;
     memset(s_block[slot], 0, sizeof(s_block[slot]));
     rx_msg_t *m = c->head; while (m) { rx_msg_t *nx = m->next; free(m); m = nx; }
     HANDLE ev = c->rx_event;
@@ -1437,6 +1456,11 @@ static void route_rx(uint8_t chan, const uint8_t *content, int clen, uint32_t st
         } else {
             repeat_rx_locked(c, chan, rxstatus, &content[10], len, len == declared);
             push = chan_push_locked(c, rxstatus, &content[10], len, stamp_us);
+        }
+        if (proto_to_engine(c->protocol) == 0x9104 &&
+            !(rxstatus & (J2534_RX_TX_MSG_TYPE | J2534_RX_TX_INDICATION))) {
+            s_kline_last_rx_us[chan] = stamp_us;
+            s_kline_have_rx[chan] = true;
         }
     }
     LeaveCriticalSection(&s_chan);
@@ -3189,9 +3213,27 @@ static long do_write(const uint8_t *p, uint16_t plen)
     if (14 + (int)dsize > plen) return ERR_INVALID_MSG;
     uint8_t chan = (uint8_t)(wire_id - 1);
     const uint8_t *data = &p[14];
+    /* The firmware flag word is the application's TxFlags, plus skip-P3_MIN on
+     * a host-run KW1281 channel when kw1281_skip_p3 asks for it. */
+    uint32_t fw_flags = txflags;
+    EnterCriticalSection(&s_chan);
+    bool kw1281 = s_kw1281[chan] && !(txflags & VCX_FW_TX_INIT_FLAGS);
+    bool have_rx = s_kline_have_rx[chan];
+    uint32_t since_rx_us = dev_host_us() - s_kline_last_rx_us[chan];
+    LeaveCriticalSection(&s_chan);
+    if (kw1281) {
+        if (s_kw1281_skip_p3) fw_flags |= VCX_FW_TX_SKIP_P3_MIN;
+        if (have_rx)
+            dev_log("  kw1281 tx ch=%u len=%u: %lu us after the last ECU frame reached "
+                    "the host (skip P3_MIN=%d)", chan, dsize, (unsigned long)since_rx_us,
+                    s_kw1281_skip_p3 ? 1 : 0);
+        else
+            dev_log("  kw1281 tx ch=%u len=%u: no ECU frame since the init (skip "
+                    "P3_MIN=%d)", chan, dsize, s_kw1281_skip_p3 ? 1 : 0);
+    }
     uint8_t body[6 + 4128]; int n = 0;
-    body[n++]=(uint8_t)(txflags>>24); body[n++]=(uint8_t)(txflags>>16);
-    body[n++]=(uint8_t)(txflags>>8);  body[n++]=(uint8_t)txflags;
+    body[n++]=(uint8_t)(fw_flags>>24); body[n++]=(uint8_t)(fw_flags>>16);
+    body[n++]=(uint8_t)(fw_flags>>8);  body[n++]=(uint8_t)fw_flags;
     body[n++]=(uint8_t)(dsize>>8);    body[n++]=(uint8_t)dsize;
     memcpy(&body[n], data, dsize); n += dsize;
 
@@ -3596,6 +3638,16 @@ static long push_param(int ch, uint16_t pid, uint32_t value)
     return st < 0 ? -1 : st != VCX_STATUS_OK ? ERR_FAILED : STATUS_NOERROR;
 }
 
+void dev_kline_reset_timing(uint32_t wire_id)
+{
+    if (wire_id == 0 || wire_id > DEV_MAX_CHANNELS) return;
+    int ch = (int)wire_id - 1;
+    EnterCriticalSection(&s_chan);
+    s_kw1281[ch] = s_kline_have_rx[ch] = false;
+    s_kline_last_rx_us[ch] = 0;
+    LeaveCriticalSection(&s_chan);
+}
+
 /* The firmware waits one idle comparam (0x45) before either init, so W5 (or
  * UART_ECHO_BYTE_PS's T0) cannot live there alongside TIDLE. Apply it for this
  * init only, and return the firmware's worst case until it pushes its record
@@ -3606,6 +3658,7 @@ long dev_five_baud_begin(uint32_t wire_id, uint32_t *worst_ms)
     *worst_ms = 0;
     if (wire_id == 0 || wire_id > DEV_MAX_CHANNELS) return ERR_INVALID_CHANNEL_ID;
     int ch = (int)wire_id - 1;
+    dev_kline_reset_timing(wire_id);
     uint16_t engine = proto_to_engine(chan_protocol(wire_id));
     const slow_defaults_t *d = NULL;
     for (size_t i = 0; i < sizeof(s_slow_defaults) / sizeof(s_slow_defaults[0]); i++)
@@ -3669,6 +3722,26 @@ void dev_five_baud_end(uint32_t wire_id, bool failed)
         }
     }
     LeaveCriticalSection(&s_link);
+}
+
+void dev_kline_keybytes(uint32_t wire_id, uint8_t kb1, uint8_t kb2, uint32_t init_stamp)
+{
+    if (wire_id == 0 || wire_id > DEV_MAX_CHANNELS) return;
+    int ch = (int)wire_id - 1;
+    unsigned kw = ((kb2 & 0x7Fu) << 7) | (kb1 & 0x7Fu);
+    bool kw1281 = kw == 1281 && proto_to_engine(chan_protocol(wire_id)) == 0x9104;
+    EnterCriticalSection(&s_chan);
+    s_kw1281[ch] = kw1281;
+    /* RX can already contain the first ECU byte after the init record. */
+    s_kline_have_rx[ch] = kw1281 && s_kline_have_rx[ch] &&
+                         (int32_t)(s_kline_last_rx_us[ch] - init_stamp) > 0;
+    LeaveCriticalSection(&s_chan);
+    if (kw1281)
+        dev_log("  key word 1281: KW1281 run by the host on the ISO9141 engine; "
+                "writes log their turnaround%s", s_kw1281_skip_p3
+                ? " and skip P3_MIN (kw1281_skip_p3=1)" : " (kw1281_skip_p3=0)");
+    else
+        dev_log("  key word %u", kw);
 }
 
 /* The firmware's value in us for a K-line timing param: the app's setting as

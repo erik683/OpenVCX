@@ -118,6 +118,12 @@ extern "C" {
 #define VCXID_TP20     0x8021u
 #define VCXID_TP16     0x8022u
 #define VCXID_KW82     0x8023u
+/* Vendor IoctlID (not the TP2_0_PS protocol ID, which shares the value) that
+ * the VW D-PDU API's J2534 layer sends on the device handle right after
+ * PassThruOpen, at the same moment as its ignition (clamp) state query.
+ * Its input and output layout are not known.  This interface has no
+ * ignition-sense input, so it is answered ERR_NOT_SUPPORTED. */
+#define VCX_IOCTL_VW_IGNITION_SENSE 0x800Eu
 #define VCX_CFG_ISO15765_EXT       0x18001u
 #define VCX_CFG_ISO15765_TXBS      0x18007u
 #define VCX_CFG_ISO15765_TXSTMIN   0x18008u

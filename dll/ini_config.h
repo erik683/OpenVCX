@@ -16,7 +16,7 @@ static ini_option_t s_ini[] = {
     {"port", "VCX_NANO_PORT"}, {"log", "VCX_NANO_LOG"},
     {"log_level", "VCX_NANO_LOG_LEVEL"}, {"hex_max", "VCX_NANO_LOG_HEXMAX"},
     {"rx_log_every", "VCX_NANO_LOG_RX_EVERY"}, {"log_collapse", NULL},
-    {"keep_warm", NULL},
+    {"keep_warm", NULL}, {"kw1281_skip_p3", NULL},
     {"repeat_reply_timeout_ms", NULL},
     {"fast_init_timeout_ms", NULL},
     {"kline_periodic", NULL},
@@ -48,7 +48,8 @@ static bool ini_valid(const char *key, const char *v)
     if (!strcmp(key, "fast_init_timeout_ms")) return ini_uint(v, 100, 30000);
     if (!strcmp(key, "kline_periodic"))
         return !_stricmp(v,"idle") || !_stricmp(v,"fixed") || !_stricmp(v,"host");
-    if (!strcmp(key, "keep_warm") || !strcmp(key, "log_collapse"))
+    if (!strcmp(key, "keep_warm") || !strcmp(key, "log_collapse") ||
+        !strcmp(key, "kw1281_skip_p3"))
         return !strcmp(v,"0") || !strcmp(v,"1") || !_stricmp(v,"on") || !_stricmp(v,"off") ||
                !_stricmp(v,"true") || !_stricmp(v,"false");
     if (!strcmp(key, "strict_validation"))

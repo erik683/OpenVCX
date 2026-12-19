@@ -69,6 +69,11 @@ The main additional constraints for client authors are:
   a PASS rule is installed. A rule matches extended IDs when its mask or
   pattern sets `CAN_29BIT_ID`. ISO15765 flow-control filters remain on the device.
   Busy-bus serial throughput and mixed-width reception need vehicle validation.
+- **KW1281:** On the ISO9141 engine, the DLL detects keyword 1281 after
+  five-baud init and logs host turnaround times on subsequent writes.
+  `kw1281_skip_p3` (see [configuration](CONFIGURATION.md)) is experimental.
+- **Vendor IOCTL `800E`** on the device handle (sent by VW's D-PDU API with its
+  ignition-state query) returns `ERR_NOT_SUPPORTED`: the Nano has no ignition-sense input.
 - **Optional APIs:** many J2534-2 IOCTLs are unsupported. TP1.6/TP2.0 firmware
   filter setters are stubs. Full J2534 conformance is not claimed.
 

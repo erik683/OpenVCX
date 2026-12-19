@@ -52,6 +52,7 @@ static void capture_api_log(const char *format, ...)
 static int failures, controls, writes, inits, delay_write, short_type, bad_open;
 static uint16_t last_init_len, filter_flow_len;
 static uint16_t init_baud = 10400;   /* sync baud in the stubbed five-baud record */
+static uint8_t init_kb1 = 0x08, init_kb2 = 0x94;   /* its key bytes */
 static bool init_silent;             /* stub pushes no five-baud record */
 static bool block_open, block_connect, block_read;
 static volatile LONG opens;
@@ -84,7 +85,7 @@ static long init_test_send(unsigned long ch, uint32_t flag, const uint8_t *data,
     (void)ch; (void)data;
     inits++; last_init_len = len;
     if (flag == 8 && !init_silent) {
-        uint8_t keys[6] = {0x55,0x08,0x94,(uint8_t)(init_baud >> 8),(uint8_t)init_baud,0};
+        uint8_t keys[6] = {0x55,init_kb1,init_kb2,(uint8_t)(init_baud >> 8),(uint8_t)init_baud,0};
         EnterCriticalSection(&s_chan);
         CHECK(chan_push_locked(&s_channels[0], 0, keys, sizeof(keys), 0) == CHAN_PUSH_OK);
         LeaveCriticalSection(&s_chan);
@@ -556,11 +557,26 @@ int main(void)
     input.NumOfBytes = 1;
     CHECK(PassThruIoctl(1, J2534_IOCTL_FIVE_BAUD_INIT, &input, &output) == 0);
     CHECK(output.NumOfBytes == 2 && keys[0] == 8 && keys[1] == 0x94);
+    CHECK(!s_kw1281[0]);
+    /* KW1281 key bytes mark the plain ISO9141 channel as host-run KW1281; the
+     * next init clears the mark until its own key bytes say otherwise. */
+    init_kb1 = 0x01; init_kb2 = 0x8A;
+    CHECK(PassThruIoctl(1, J2534_IOCTL_FIVE_BAUD_INIT, &input, &output) == 0);
+    CHECK(keys[0] == 0x01 && keys[1] == 0x8A && s_kw1281[0]);
+    init_kb1 = 0x08; init_kb2 = 0x94;
+    CHECK(PassThruIoctl(1, J2534_IOCTL_FIVE_BAUD_INIT, &input, &output) == 0);
+    CHECK(!s_kw1281[0]);
     CHECK(PassThruIoctl(1, J2534_IOCTL_FAST_INIT, NULL, NULL) == 0);
     CHECK(last_init_len == 0);
     PASSTHRU_MSG msg = {0}; msg.ProtocolID = J2534_ISO9141; msg.DataSize = 3;
     CHECK(PassThruIoctl(1, J2534_IOCTL_FAST_INIT, &msg, NULL) == 0); CHECK(last_init_len == 3);
 
+    /* The UART_ECHO_BYTE engine runs KW1281 itself: no host-run mark there. */
+    reset(J2534_2_UART_ECHO_BYTE_PS);
+    init_kb1 = 0x01; init_kb2 = 0x8A;
+    CHECK(PassThruIoctl(1, J2534_IOCTL_FIVE_BAUD_INIT, &input, &output) == 0);
+    CHECK(!s_kw1281[0]);
+    init_kb1 = 0x08; init_kb2 = 0x94;
     reset(J2534_2_UART_ECHO_BYTE_PS);
     api_log_used = 0; api_log[0] = 0; capture_logging = true;
     keys[0] = keys[1] = 0; output.NumOfBytes = 2;
