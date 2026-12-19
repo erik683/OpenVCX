@@ -24,7 +24,7 @@
 #pragma comment(lib, "advapi32.lib")
 #endif
 
-#define DLL_VERSION_STR "0.2.0"
+#define DLL_VERSION_STR "0.3.0-odis-test.2"
 #define API_VERSION_STR "04.04"
 #ifndef DLL_BUILD_ID
 #define DLL_BUILD_ID "unfingerprinted"
