@@ -61,6 +61,14 @@ The main additional constraints for client authors are:
 - **Link loss:** an open session returns `ERR_DEVICE_NOT_CONNECTED` until
   the application closes the lost session. Reopen to start a new session.
   A read that loses the link after taking frames returns those frames first.
+- **Raw CAN filters:** firmware receive-all mode is used for reception;
+  the firmware reports each frame's ID width.
+  The DLL applies each logical PASS and BLOCK rule using the received ID width
+  and mask, honoring the channel's ID width, with separate IDs and a
+  default of blocking bus messages before
+  a PASS rule is installed. A rule matches extended IDs when its mask or
+  pattern sets `CAN_29BIT_ID`. ISO15765 flow-control filters remain on the device.
+  Busy-bus serial throughput and mixed-width reception need vehicle validation.
 - **Optional APIs:** many J2534-2 IOCTLs are unsupported. TP1.6/TP2.0 firmware
   filter setters are stubs. Full J2534 conformance is not claimed.
 

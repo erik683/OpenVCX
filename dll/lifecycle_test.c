@@ -617,6 +617,76 @@ static void api_answers_contract(void)
     dev_channels_clear();
 }
 
+static void inject_can(uint32_t status, uint8_t id, uint8_t payload)
+{
+    uint8_t rx[15] = {0x80,1,0,0, 0,0,(uint8_t)(status >> 8),(uint8_t)status,
+                      0,5, 0,0,1,id,payload};
+    route_rx(0, rx, sizeof(rx), 0);
+}
+
+static void raw_can_filter_contract(void)
+{
+    reset_channel();
+    dev_channel_remove(1);
+    CHECK(dev_channel_add(1, J2534_CAN) != NULL);
+    s_connect_flags[0] = J2534_CONNECT_CAN_ID_BOTH;
+    PASSTHRU_MSG mask = {0}, pattern = {0}, msg[6];
+    mask.ProtocolID = pattern.ProtocolID = J2534_CAN;
+    mask.DataSize = pattern.DataSize = 4;
+    unsigned long std, ext, dup, block, n;
+    inject_can(0, 0x23, 0x62);
+    CHECK(s_channels[0].count == 0);
+    CHECK(PassThruStartMsgFilter(1, J2534_PASS_FILTER, &mask, &pattern, NULL, &std) == 0);
+    /* CAN_29BIT_ID on either the mask or the pattern makes the rule extended. */
+    pattern.TxFlags = J2534_TX_CAN_29BIT_ID;
+    CHECK(PassThruStartMsgFilter(1, J2534_PASS_FILTER, &mask, &pattern, NULL, &dup) == 0);
+    mask.TxFlags = J2534_TX_CAN_29BIT_ID;
+    CHECK(PassThruStartMsgFilter(1, J2534_PASS_FILTER, &mask, &pattern, NULL, &ext) == 0);
+    CHECK(std != ext && dup != ext && dup != std);
+    inject_can(0, 0x23, 0x62);
+    inject_can(J2534_RX_CAN_29BIT_ID, 0x23, 0x62);
+    n = 2; CHECK(PassThruReadMsgs(1, msg, &n, 0) == 0 && n == 2);
+    CHECK(msg[0].RxStatus == 0 && msg[1].RxStatus == J2534_RX_CAN_29BIT_ID);
+    CHECK(PassThruStopMsgFilter(1, std) == 0);
+    CHECK(PassThruStopMsgFilter(1, ext) == 0);
+    inject_can(0, 0x23, 0x62);
+    inject_can(J2534_RX_CAN_29BIT_ID, 0x23, 0x62);
+    n = 1; CHECK(PassThruReadMsgs(1, msg, &n, 0) == 0 && msg[0].RxStatus == J2534_RX_CAN_29BIT_ID);
+    CHECK(PassThruStopMsgFilter(1, dup) == 0);
+    CHECK(PassThruStopMsgFilter(1, dup) == ERR_INVALID_FILTER_ID);
+    /* Match both ID and payload, including an extended numeric ID below 0x800. */
+    mask.DataSize = pattern.DataSize = 5;
+    memset(mask.Data, 0xFF, 5);
+    pattern.Data[2] = 1; pattern.Data[3] = 0x23; pattern.Data[4] = 0x62;
+    CHECK(PassThruStartMsgFilter(1, J2534_PASS_FILTER, &mask, &pattern, NULL, &ext) == 0);
+    mask.TxFlags = pattern.TxFlags = 0;
+    CHECK(PassThruStartMsgFilter(1, J2534_PASS_FILTER, &mask, &pattern, NULL, &std) == 0);
+    CHECK(PassThruStartMsgFilter(1, J2534_BLOCK_FILTER, &mask, &pattern, NULL, &block) == 0);
+    inject_can(0, 0x23, 0x62);
+    inject_can(J2534_RX_CAN_29BIT_ID, 0x24, 0x62);
+    inject_can(J2534_RX_CAN_29BIT_ID, 0x23, 0x63);
+    inject_can(J2534_RX_CAN_29BIT_ID, 0x23, 0x62);
+    n = 1; CHECK(PassThruReadMsgs(1, msg, &n, 0) == 0 && msg[0].RxStatus == J2534_RX_CAN_29BIT_ID);
+    CHECK(PassThruStopMsgFilter(1, block) == 0);
+    CHECK(PassThruStopMsgFilter(1, ext) == 0);
+    inject_can(J2534_RX_CAN_29BIT_ID, 0x23, 0x62);
+    inject_can(0, 0x23, 0x62);
+    n = 1; CHECK(PassThruReadMsgs(1, msg, &n, 0) == 0 && msg[0].RxStatus == 0);
+    CHECK(PassThruIoctl(1, J2534_IOCTL_CLEAR_MSG_FILTERS, NULL, NULL) == 0);
+    CHECK(PassThruStopMsgFilter(1, std) == ERR_INVALID_FILTER_ID);
+    inject_can(0, 0x23, 0x62);
+    inject_can(J2534_RX_TX_MSG_TYPE, 0x23, 0x62);
+    n = 1; CHECK(PassThruReadMsgs(1, msg, &n, 0) == 0 && msg[0].RxStatus == J2534_RX_TX_MSG_TYPE);
+    CHECK(s_channels[0].count == 0);
+    /* A standard-only channel still rejects extended frames, even if a
+     * caller installed a width-mismatched receive rule. */
+    s_connect_flags[0] = 0;
+    mask.TxFlags = pattern.TxFlags = J2534_TX_CAN_29BIT_ID;
+    CHECK(PassThruStartMsgFilter(1, J2534_PASS_FILTER, &mask, &pattern, NULL, &ext) == 0);
+    inject_can(J2534_RX_CAN_29BIT_ID, 0x23, 0x62);
+    CHECK(s_channels[0].count == 0);
+}
+
 int main(void)
 {
     /* dev_init opens the configured log immediately, before the first capture. */
@@ -627,6 +697,7 @@ int main(void)
     kline_periodic_contract();
     refused_pin_contract();
     log_collapse_contract();
+    raw_can_filter_contract();
     uint32_t id;
     for (uint32_t kind = J2534_PASS_FILTER; kind <= J2534_BLOCK_FILTER; kind++) {
         reset_channel();

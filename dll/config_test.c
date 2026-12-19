@@ -181,7 +181,7 @@ int main(void)
     channel(J2534_ISO9141); params_result = -1;
     CHECK(set(timing, 1) == -1); CHECK(!dev_channel_find(1));
     channel(J2534_CAN);
-    s_filt_n[0] = 1;
+    s_can_pass[0][0].in_use = true;
     CHECK(set(repin, 1) == ERR_CHANNEL_IN_USE); CHECK(calls == 0);
     CHECK(!s_pins_set[0]); CHECK(cfg_get(0, J2534_2_CFG_J1962_PINS) == 0);
     channel(J2534_CAN); s_periodic[0].in_use = true; s_periodic[0].chan = 0;
@@ -221,21 +221,32 @@ int main(void)
         CHECK(filt_ops == 4 && filt_op[0] == VCX_OP_FILTINIT);
         CHECK(del_record(1, 0)); CHECK(del_record(2, 1)); CHECK(del_record(3, 2));
     }
-    /* PASS records carry pattern then mask, the order the firmware reads
-     * (list_msg, mask_msg).  Honda HDS: 29-bit mask FF FF FF 00, pattern 18 DA F1 00. */
+    /* Raw CAN uses firmware receive-all mode, with independent host rules. */
     {
         channel(J2534_CAN); filt_ops = 0;
-        uint8_t req[18 + 8] = {0}, resp[4]; uint16_t rl = 0;
-        wr32le(req, 1); wr32le(req + 4, J2534_PASS_FILTER); wr32le(req + 8, 0x100);
-        req[12] = 4; req[14] = 4;
-        const uint8_t mask[4] = {0xFF, 0xFF, 0xFF, 0x00}, patt[4] = {0x18, 0xDA, 0xF1, 0x00};
-        memcpy(req + 18, mask, 4); memcpy(req + 22, patt, 4);
-        CHECK(do_filter(req, sizeof(req), resp, &rl, sizeof(resp)) == 0);
-        const uint8_t want[13] = {0x01, 0x00, 0x01, 0x01, 0x04,
-                                  0x18, 0xDA, 0xF1, 0x00, 0xFF, 0xFF, 0xFF, 0x00};
-        CHECK(filt_ops == 1 && filt_op[0] == VCX_OP_ADDFILT && filt_len[0] == 13 &&
-              !memcmp(filt_rec[0], want, 13));
+        uint8_t req[26] = {0}, resp[4], stop[8] = {0}; uint16_t rl = 0;
+        wr32le(req, 1); wr32le(req + 4, J2534_PASS_FILTER);
+        req[12] = req[14] = 4;
+        CHECK(do_filter(req, sizeof(req), resp, &rl, 4) == 0);
+        uint32_t standard = rd32le(resp);
+        wr32le(req + 8, J2534_TX_CAN_29BIT_ID);
+        CHECK(do_filter(req, sizeof(req), resp, &rl, 4) == 0);
+        uint32_t extended = rd32le(resp);
+        CHECK(standard && extended && standard != extended && filt_ops == 0);
+        wr32le(stop, 1); wr32le(stop + 4, standard);
+        CHECK(do_stop_filter(stop) == 0);
+        CHECK(do_stop_filter(stop) == ERR_INVALID_FILTER_ID);
+        CHECK(do_clear_filters(1) == 0 && filt_ops == 0);
+        wr32le(stop + 4, extended);
+        CHECK(do_stop_filter(stop) == ERR_INVALID_FILTER_ID);
+        for (int i = 0; i < VCX_MAX_FILTERS; i++)
+            CHECK(do_filter(req, sizeof(req), resp, &rl, 4) == 0);
+        CHECK(do_filter(req, sizeof(req), resp, &rl, 4) == ERR_EXCEEDED_LIMIT);
         dev_channels_clear();
+        uint8_t params[6] = {0, 3, 0, 7, 0xA1, 0x20};
+        CHECK(chan_bring_up(0, 0x8101, params, sizeof(params)) == 0);
+        CHECK(filt_ops == 1 && filt_op[0] == VCX_OP_FILTINIT &&
+              filt_len[0] == 1 && filt_rec[0][0] == 0);
     }
     /* Configuration cannot change underneath an active host. */
     CHECK(ini_valid("port", "COM5"));

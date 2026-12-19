@@ -205,6 +205,10 @@ static volatile LONG s_link_dead;     /* fatal reader error */
 static HANDLE      s_link_dead_event;
 static volatile LONG s_session_lost;  /* latched until the application closes */
 static dev_channel_t s_channels[DEV_MAX_CHANNELS];
+/* PassThruConnect Flags for the channel.  Channel-level, so a pin-change reopen
+ * (SET_CONFIG repin) must replay their firmware-param mappings alongside the
+ * cached comm-params -- a fresh open resets every comm-param. */
+static uint32_t s_connect_flags[DEV_MAX_CHANNELS];
 static uint32_t    s_filter_seq[DEV_MAX_CHANNELS];
 static HANDLE      s_reader;
 static volatile LONG s_reader_run;
@@ -464,21 +468,42 @@ static int      s_filt_n[DEV_MAX_CHANNELS];
  * thread; a block add never touches the wire, so no s_io ordering concern). */
 #define VCX_MAX_BLOCK 8
 typedef struct {
-    bool in_use; uint32_t id; uint8_t len; uint8_t mask[12], patt[12];
-} block_rule_t;
-static block_rule_t s_block[DEV_MAX_CHANNELS][VCX_MAX_BLOCK];
+    bool in_use; uint32_t id; uint32_t flags; uint8_t len; uint8_t mask[12], patt[12];
+} msg_filter_rule_t;
+static msg_filter_rule_t s_block[DEV_MAX_CHANNELS][VCX_MAX_BLOCK];
 
-static bool rx_blocked_locked(uint8_t chan, const uint8_t *data, uint16_t len)
+/* The raw CAN firmware can select extended hardware filters via bit 31 of
+ * the pattern, then strips that bit before its software match. Receive-all
+ * mode (0) bypasses both filters; raw_can_read returns the actual ID width.
+ * Keep independent logical PASS rules, with the same matching as BLOCK. */
+static msg_filter_rule_t s_can_pass[DEV_MAX_CHANNELS][VCX_MAX_FILTERS];
+
+static bool rule_matches(const msg_filter_rule_t *rule, bool can, uint32_t status,
+                         const uint8_t *data, uint16_t len)
 {
-    for (int i = 0; i < VCX_MAX_BLOCK; i++) {
-        block_rule_t *b = &s_block[chan][i];
-        if (!b->in_use || b->len == 0 || len < b->len) continue;
-        bool hit = true;
-        for (int k = 0; k < b->len; k++)
-            if ((data[k] & b->mask[k]) != (b->patt[k] & b->mask[k])) { hit = false; break; }
-        if (hit) return true;
+    if (!rule->in_use || !rule->len || len < rule->len) return false;
+    if (can && ((rule->flags ^ status) & J2534_RX_CAN_29BIT_ID)) return false;
+    for (int k = 0; k < rule->len; k++)
+        if ((data[k] & rule->mask[k]) != (rule->patt[k] & rule->mask[k])) return false;
+    return true;
+}
+
+static bool rx_filtered_locked(uint8_t chan, uint32_t proto, uint32_t status,
+                               const uint8_t *data, uint16_t len)
+{
+    bool raw_can = proto_to_engine(proto) == 0x8101;
+    if (raw_can) {
+        if (status & (J2534_RX_TX_MSG_TYPE | J2534_RX_TX_INDICATION)) return false;
+        uint32_t flags = s_connect_flags[chan];
+        if (!(flags & J2534_CONNECT_CAN_ID_BOTH) &&
+            ((flags ^ status) & J2534_RX_CAN_29BIT_ID)) return true;
     }
-    return false;
+    for (int i = 0; i < VCX_MAX_BLOCK; i++)
+        if (rule_matches(&s_block[chan][i], raw_can, status, data, len)) return true;
+    if (!raw_can) return false;
+    for (int i = 0; i < VCX_MAX_FILTERS; i++)
+        if (rule_matches(&s_can_pass[chan][i], true, status, data, len)) return false;
+    return true;
 }
 
 #define DEV_MAX_PERIODIC 8
@@ -1175,6 +1200,7 @@ dev_channel_t *dev_channel_add(uint32_t wire_id, uint32_t protocol)
     c->in_use = true; c->wire_id = wire_id; c->protocol = protocol;
     c->rx_event = ev ? ev : CreateEvent(NULL, FALSE, FALSE, NULL);
     s_filter_seq[i] = 0;
+    memset(s_can_pass[i], 0, sizeof(s_can_pass[i]));
     LeaveCriticalSection(&s_chan);
     return c;
 }
@@ -1224,6 +1250,7 @@ static void chan_free_locked(dev_channel_t *c)
 {
     size_t slot = (size_t)(c - s_channels);
     s_filt_n[slot] = 0;
+    memset(s_can_pass[slot], 0, sizeof(s_can_pass[slot]));
     memset(s_block[slot], 0, sizeof(s_block[slot]));
     rx_msg_t *m = c->head; while (m) { rx_msg_t *nx = m->next; free(m); m = nx; }
     HANDLE ev = c->rx_event;
@@ -1403,8 +1430,8 @@ static void route_rx(uint8_t chan, const uint8_t *content, int clen, uint32_t st
     bool blocked = false;
     chan_push_result_t push = CHAN_PUSH_OK;
     if (c) {
-        if (rx_blocked_locked(chan, &content[10], len)) {
-            blocked = true;   /* BLOCK_FILTER match: drop before it reaches the app */
+        if (rx_filtered_locked(chan, c->protocol, rxstatus, &content[10], len)) {
+            blocked = true;   /* rejected by the channel message filters */
             /* ...but it was still the ECU's turn on a half-duplex wire. */
             repeat_rx_locked(c, chan, rxstatus, &content[10], len, false);
         } else {
@@ -1415,7 +1442,7 @@ static void route_rx(uint8_t chan, const uint8_t *content, int clen, uint32_t st
     LeaveCriticalSection(&s_chan);
     if (blocked) {
         if (dev_log_enabled())
-            dev_log("  rx ch=%u dropped by BLOCK_FILTER (len=%u)", chan, len);
+            dev_log("  rx ch=%u dropped by message filter (len=%u)", chan, len);
     } else if (!had_channel) {
         /* Traffic on a channel this DLL never opened is exactly the artifact
          * worth keeping -- and was the one thing thrown away without a word. */
@@ -2713,10 +2740,6 @@ uint8_t dev_channel_uart_pin(uint32_t wire_id)
 {
     return (wire_id && wire_id <= DEV_MAX_CHANNELS) ? s_uart_pin[wire_id - 1] : 0;
 }
-/* PassThruConnect Flags for the channel.  Channel-level, so a pin-change reopen
- * (SET_CONFIG repin) must replay their firmware-param mappings alongside the
- * cached comm-params -- a fresh open resets every comm-param. */
-static uint32_t s_connect_flags[DEV_MAX_CHANNELS];
 
 static uint32_t rd32le(const uint8_t *p)
 { return (uint32_t)p[0] | (p[1]<<8) | (p[2]<<16) | ((uint32_t)p[3]<<24); }
@@ -3039,10 +3062,10 @@ static long chan_bring_up(uint8_t chan, uint16_t engine,
     if (st < 0) return -1;
     if (st != VCX_STATUS_OK) return (st == 0xFE) ? ERR_DEVICE_NOT_CONNECTED : ERR_FAILED;
 
-    uint8_t one = 0x01, chb = chan;
+    uint8_t mode = engine == 0x8101 ? 0 : 1, chb = chan;
     if (vcx_xact(0x00, VCX_OP_PARAMS,   chan, params, (uint16_t)plen,
                  NULL, NULL, 0) != VCX_STATUS_OK ||
-        vcx_xact(0x00, VCX_OP_FILTINIT, chan, &one, 1, NULL, NULL, 0) != VCX_STATUS_OK ||
+        vcx_xact(0x00, VCX_OP_FILTINIT, chan, &mode, 1, NULL, NULL, 0) != VCX_STATUS_OK ||
         vcx_xact(0x00, VCX_OP_START,    chan, &chb, 1, NULL, NULL, 0) != VCX_STATUS_OK) {
         /* OPEN went through but a later step did not.  Unwind it with the same
          * STOP+CLOSE do_disconnect uses, or the device keeps a channel it thinks
@@ -3103,7 +3126,9 @@ static long do_connect(const uint8_t *p, uint8_t *resp, uint16_t *rl, uint16_t c
     }
     /* Map the connect Flags into supported comm-params (checksum) and cache
      * them so a later pin-change reopen replays them -- see the repin path. */
+    EnterCriticalSection(&s_chan);
     s_connect_flags[chan] = flags;
+    LeaveCriticalSection(&s_chan);
     emit_connect_flag_params(par, &par_n, sizeof(par), engine, flags);
     if (flags & (J2534_CONNECT_ISO9141_K_LINE_ONLY | PT_CONNECT_LISTEN_ONLY |
                  PT_CONNECT_SELF_TEST))
@@ -3262,31 +3287,32 @@ static long do_filter(const uint8_t *p, uint16_t plen, uint8_t *resp, uint16_t *
                                   dev_strict_validation());
     if (vst != STATUS_NOERROR) return vst;
 
-    /* BLOCK is matched host-side: the firmware command-0x48 block record was
-     * never captured, so the DLL stores the rule and drops matching frames in
-     * route_rx.  Ids come from the shared s_filter_seq space so StopMsgFilter
-     * and CLEAR_MSG_FILTERS reach block rules too. */
-    if (ftype == J2534_BLOCK_FILTER) {
+    bool raw_can = proto_to_engine(proto) == 0x8101;
+    if (raw_can && ftype == J2534_FLOW_CONTROL_FILTER) return ERR_NOT_SUPPORTED;
+    if (ftype == J2534_BLOCK_FILTER || (raw_can && ftype == J2534_PASS_FILTER)) {
+        msg_filter_rule_t *rules = ftype == J2534_BLOCK_FILTER ? s_block[chan] : s_can_pass[chan];
+        int limit = ftype == J2534_BLOCK_FILTER ? VCX_MAX_BLOCK : VCX_MAX_FILTERS;
         EnterCriticalSection(&s_chan);
-        for (int i = 0; i < VCX_MAX_BLOCK; i++) {
-            block_rule_t *b = &s_block[chan][i];
-            if (b->in_use && b->len == mlen &&
-                memcmp(b->mask, mask, mlen) == 0 &&
-                memcmp(b->patt, patt, mlen) == 0) {
+        int slot = -1;
+        for (int i = 0; i < limit; i++) {
+            if (!rules[i].in_use && slot < 0) slot = i;
+            if (!raw_can && rules[i].in_use && rules[i].len == mlen &&
+                !memcmp(rules[i].mask, mask, mlen) && !memcmp(rules[i].patt, patt, mlen)) {
                 LeaveCriticalSection(&s_chan);
                 return ERR_NOT_UNIQUE;
             }
         }
-        int bslot = -1;
-        for (int i = 0; i < VCX_MAX_BLOCK; i++)
-            if (!s_block[chan][i].in_use) { bslot = i; break; }
-        if (bslot < 0) { LeaveCriticalSection(&s_chan); return ERR_EXCEEDED_LIMIT; }
-        uint32_t bid = ++s_filter_seq[chan];
-        block_rule_t *b = &s_block[chan][bslot];
-        b->in_use = true; b->id = bid; b->len = (uint8_t)mlen;
-        memcpy(b->mask, mask, mlen); memcpy(b->patt, patt, mlen);
+        if (slot < 0) { LeaveCriticalSection(&s_chan); return ERR_EXCEEDED_LIMIT; }
+        uint32_t id = ++s_filter_seq[chan];
+        msg_filter_rule_t *rule = &rules[slot];
+        rule->in_use = true;
+        rule->id = id;
+        rule->flags = flags;
+        rule->len = (uint8_t)mlen;
+        memcpy(rule->mask, mask, mlen);
+        memcpy(rule->patt, patt, mlen);
         LeaveCriticalSection(&s_chan);
-        if (resp && cap >= 4) { wr32le(resp, bid); if (rl) *rl = 4; }
+        if (resp && cap >= 4) { wr32le(resp, id); if (rl) *rl = 4; }
         return STATUS_NOERROR;
     }
 
@@ -3326,18 +3352,15 @@ static long do_filter(const uint8_t *p, uint16_t plen, uint8_t *resp, uint16_t *
         f[n++]=0x00 /* slot, set below */; f[n++]=0x02; f[n++]=0x02; f[n++]=(uint8_t)w;
         memcpy(&f[n], patt, w); n+=w; memcpy(&f[n], mask, w); n+=w; memcpy(&f[n], fc, w); n+=w;
     }
-    if (s_filt_n[chan] >= VCX_MAX_FILTERS) return ERR_EXCEEDED_LIMIT;
-    /* Each filter gets its own firmware slot.  Every record used to go out as
-     * slot 0, so each new filter overwrote the previous one and only the most
-     * recently added flow-control id was ever answered (FORScan: the GEM went
-     * deaf once the IC's filter was added after it). */
-    f[VCX_FILT_SLOT_BYTE] = (uint8_t)s_filt_n[chan];
-    /* Uniqueness: an identical record, apart from its slot, is already installed. */
+    /* Other protocol engines keep their existing firmware filters. */
     for (int i = 0; i < s_filt_n[chan]; i++)
         if (s_filt_len[chan][i] == n && s_filt[chan][i][0] == f[0] &&
             memcmp(s_filt[chan][i] + VCX_FILT_SLOT_BYTE + 1, f + VCX_FILT_SLOT_BYTE + 1,
                    n - VCX_FILT_SLOT_BYTE - 1) == 0)
             return ERR_NOT_UNIQUE;
+    /* Only a distinct record needs another firmware slot. */
+    if (s_filt_n[chan] >= VCX_MAX_FILTERS) return ERR_EXCEEDED_LIMIT;
+    f[VCX_FILT_SLOT_BYTE] = (uint8_t)s_filt_n[chan];
     uint32_t fid = ++s_filter_seq[chan];
     long st = vcx_xact(0x00, VCX_OP_ADDFILT, chan, f, n, NULL, NULL, 0);
     if (st < 0) { s_filter_seq[chan]--; return -1; }
@@ -3363,6 +3386,12 @@ static long do_stop_filter(const uint8_t *p)
         /* Not a device filter -- it may be a host-side BLOCK rule, which shares
          * the id space.  Clearing one needs no filter-bank replay. */
         EnterCriticalSection(&s_chan);
+        for (int i = 0; i < VCX_MAX_FILTERS; i++)
+            if (s_can_pass[chan][i].in_use && s_can_pass[chan][i].id == fid) {
+                s_can_pass[chan][i].in_use = false;
+                LeaveCriticalSection(&s_chan);
+                return STATUS_NOERROR;
+            }
         for (int i = 0; i < VCX_MAX_BLOCK; i++)
             if (s_block[chan][i].in_use && s_block[chan][i].id == fid) {
                 s_block[chan][i].in_use = false;
@@ -3388,7 +3417,9 @@ static long do_clear_filters(uint32_t wire_id)
     uint8_t chan = (uint8_t)(wire_id - 1);
     EnterCriticalSection(&s_chan);
     memset(s_block[chan], 0, sizeof(s_block[chan]));
+    memset(s_can_pass[chan], 0, sizeof(s_can_pass[chan]));
     LeaveCriticalSection(&s_chan);
+    if (proto_to_engine(chan_protocol(wire_id)) == 0x8101) return STATUS_NOERROR;
     int prev_n = s_filt_n[chan];
     s_filt_n[chan] = 0;
     return filters_replay(chan, prev_n);
@@ -4524,6 +4555,7 @@ static long do_ioctl(const uint8_t *p, uint16_t plen, uint8_t *resp, uint16_t *r
             /* Completed repeats retain their record until explicit STOP. */
             if (s_repeat[ch].used) busy = true;
             for (int k = 0; k < VCX_MAX_BLOCK; k++) if (s_block[ch][k].in_use) busy = true;
+            for (int k = 0; k < VCX_MAX_FILTERS; k++) if (s_can_pass[ch][k].in_use) busy = true;
             LeaveCriticalSection(&s_chan);
             EnterCriticalSection(&s_per);
             for (int k = 0; k < DEV_MAX_PERIODIC; k++)
