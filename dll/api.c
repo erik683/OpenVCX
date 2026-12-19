@@ -204,6 +204,18 @@ static long request_err(long rc, const char *what)
     return set_err(rc, "%s: J2534 error %ld", what, rc);
 }
 
+static bool session_lost(void)
+{
+    return g_open && dev_session_lost();
+}
+
+static long chan_err(const char *call, unsigned long ch)
+{
+    (void)ch;
+    if (session_lost()) return set_err(ERR_DEVICE_NOT_CONNECTED, "%s: device disconnected", call);
+    return set_err(ERR_INVALID_CHANNEL_ID, "%s: bad channel", call);
+}
+
 /* Log a message as the application sees it: RxStatus decides whether it is a
  * loopback echo (0x01), a TxDone indication (0x09) or bus traffic, and the
  * leading bytes identify the CAN id and service.
@@ -374,11 +386,12 @@ static rx_msg_t *wait_uart_init_reply(unsigned long channel, uint64_t generation
 {
     DWORD start = GetTickCount();
     bool malformed = false;
-    for (;;) {
+    while (!session_lost()) {
         rx_msg_t *m = NULL;
         HANDLE event = NULL;
         if (!dev_channel_pop_generation(channel, generation, &m, &event)) {
-            *status = ERR_INVALID_CHANNEL_ID;
+            *status = session_lost() ? ERR_DEVICE_NOT_CONNECTED
+                                                : ERR_INVALID_CHANNEL_ID;
             return NULL;
         }
         bool had_message = m != NULL;
@@ -399,9 +412,10 @@ static rx_msg_t *wait_uart_init_reply(unsigned long channel, uint64_t generation
         }
         DWORD elapsed = GetTickCount() - start;
         if (elapsed >= timeout) break;
-        if (!had_message && WaitForSingleObject(event, timeout - elapsed) != WAIT_OBJECT_0) break;
+        if (!had_message && !dev_wait_init_rx(event, timeout - elapsed)) break;
     }
-    *status = malformed ? ERR_INVALID_MSG : ERR_TIMEOUT;
+    *status = session_lost() ? ERR_DEVICE_NOT_CONNECTED :
+              malformed ? ERR_INVALID_MSG : ERR_TIMEOUT;
     return NULL;
 }
 
@@ -420,6 +434,7 @@ static long api_PassThruOpen(void *pName, unsigned long *pDeviceID)
     if (!pDeviceID) {
         return set_err(ERR_NULL_PARAMETER, "PassThruOpen: NULL pDeviceID");
     }
+    if (session_lost()) return set_err(ERR_DEVICE_NOT_CONNECTED, "PassThruOpen: close lost session first");
     if (g_open) {
         return set_err(ERR_DEVICE_IN_USE, "PassThruOpen: already open");
     }
@@ -452,6 +467,7 @@ static long api_PassThruOpen(void *pName, unsigned long *pDeviceID)
         info_len = 0;
     format_fw_version(info, info_len, g_fw_version, sizeof(g_fw_version));
 
+    dev_session_clear_loss();
     InterlockedExchange(&g_open, 1);
     *pDeviceID = DEVICE_ID;
     char module_path[MAX_PATH], module_hash[65];
@@ -469,18 +485,25 @@ static long api_PassThruClose(unsigned long DeviceID)
     if (!g_open || DeviceID != DEVICE_ID) {
         return set_err(ERR_INVALID_DEVICE_ID, "PassThruClose: bad device id");
     }
+    if (session_lost()) {
+        dev_disconnect();
+        InterlockedExchange(&g_open, 0);
+        dev_session_clear_loss();
+        return set_err(ERR_DEVICE_NOT_CONNECTED, "PassThruClose: lost session released");
+    }
     dev_request(PT_CMD_CLOSE, NULL, 0, NULL, NULL, 0);
     long rc = dev_session_close();
-    if (rc < 0) {
-        /* A physically lost link cannot be cleaned up through this session.
-         * Release the API handle so Open can rediscover it; the backend keeps
-         * uncertain voltage/timer state for cleanup on the next connection. */
-        if (!dev_is_connected()) InterlockedExchange(&g_open, 0);
-        return xfer_err("PassThruClose");
+    if (rc != STATUS_NOERROR && !dev_is_connected()) {
+        dev_disconnect();
+        InterlockedExchange(&g_open, 0);
+        dev_session_clear_loss();
+        return set_err(ERR_DEVICE_NOT_CONNECTED, "PassThruClose: lost session released");
     }
+    if (rc < 0) return xfer_err("PassThruClose");
     if (rc != STATUS_NOERROR)
         return set_err(rc, "PassThruClose: device cleanup failed (%ld)", rc);
     InterlockedExchange(&g_open, 0);
+    dev_session_clear_loss();
     return STATUS_NOERROR;
 }
 
@@ -581,13 +604,21 @@ long WINAPI PassThruReadMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
         } \
     } while (0)
     if (!collapse) READ_ENTRY();
+    if (session_lost()) {
+        if (pNumMsgs) *pNumMsgs = 0;
+        return poll_failed(collapse, "read_lost", "want", ChannelID, asked, Timeout,
+                           ERR_DEVICE_NOT_CONNECTED, "PassThruReadMsgs: device disconnected");
+    }
     if (!pMsg || !pNumMsgs) {
         READ_ENTRY();
         return set_err(ERR_NULL_PARAMETER, "PassThruReadMsgs: NULL parameter");
     }
     dev_channel_snapshot_t snapshot;
-    if (!dev_channel_snapshot(ChannelID, &snapshot)) {
+    if (session_lost() || !dev_channel_snapshot(ChannelID, &snapshot)) {
         *pNumMsgs = 0;
+        if (session_lost())
+            return poll_failed(collapse, "read_lost", "want", ChannelID, asked, Timeout,
+                               ERR_DEVICE_NOT_CONNECTED, "PassThruReadMsgs: device disconnected");
         return poll_failed(collapse, "read_badch", "want", ChannelID, asked, Timeout,
                            ERR_INVALID_CHANNEL_ID, "PassThruReadMsgs: bad channel");
     }
@@ -602,12 +633,16 @@ long WINAPI PassThruReadMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
     while (got < want) {
         /* A concurrent Disconnect can recycle the slot while this caller is
          * waiting.  Never deliver that new channel's traffic to this one. */
+        if (session_lost()) break;
         if (got && Timeout && GetTickCount() - start >= Timeout) break;
         rx_msg_t *m = NULL;
         HANDLE event = snapshot.rx_event;
         if (!dev_channel_pop_generation(ChannelID, snapshot.generation, &m, &event)) {
+            if (got && session_lost()) break;
             *pNumMsgs = got;
             READ_ENTRY();
+            if (session_lost())
+                return chan_err("PassThruReadMsgs", ChannelID);
             return set_err(ERR_INVALID_CHANNEL_ID,
                            "PassThruReadMsgs: channel disconnected");
         }
@@ -645,6 +680,15 @@ long WINAPI PassThruReadMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
     }
 
     *pNumMsgs = got;
+    if (session_lost()) {
+        if (!got) return chan_err("PassThruReadMsgs", ChannelID);
+        /* These frames are already off the queue: deliver them.  The loss stays
+         * latched and fails the next call. */
+        if (dev_log_verbose())
+            dev_log("PassThruReadMsgs <= ch=%lu got=%lu of %lu before link loss rc=0",
+                    ChannelID, got, want);
+        return STATUS_NOERROR;
+    }
 
     /* A pending buffer overflow is surfaced only after the queued messages have
      * been handed back: the frames that arrived are delivered (pNumMsgs already
@@ -654,6 +698,7 @@ long WINAPI PassThruReadMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
     bool overflow = false;
     if (!dev_channel_take_overflow(ChannelID, snapshot.generation, &overflow)) {
         READ_ENTRY();
+        if (session_lost()) return chan_err("PassThruReadMsgs", ChannelID);
         return set_err(ERR_INVALID_CHANNEL_ID, "PassThruReadMsgs: channel disconnected");
     }
     if (overflow) {
@@ -708,6 +753,11 @@ static long api_PassThruWriteMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
     if (verbose && !collapse)
         dev_log("PassThruWriteMsgs -> ch=%lu count=%lu timeout=%lu", ChannelID,
                 asked, Timeout);
+    if (session_lost()) {
+        if (pNumMsgs) *pNumMsgs = 0;
+        return poll_failed(collapse, "write_lost", "count", ChannelID, asked, Timeout,
+                           ERR_DEVICE_NOT_CONNECTED, "PassThruWriteMsgs: device disconnected");
+    }
     if (!pMsg || !pNumMsgs) {
         if (verbose && collapse)
             dev_log("PassThruWriteMsgs -> ch=%lu count=%lu timeout=%lu", ChannelID,
@@ -715,8 +765,11 @@ static long api_PassThruWriteMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
         return set_err(ERR_NULL_PARAMETER, "PassThruWriteMsgs: NULL parameter");
     }
     dev_channel_t *ch = dev_channel_find(ChannelID);
-    if (!ch) {
+    if (session_lost() || !ch) {
         *pNumMsgs = 0;
+        if (session_lost())
+            return poll_failed(collapse, "write_lost", "count", ChannelID, asked, Timeout,
+                               ERR_DEVICE_NOT_CONNECTED, "PassThruWriteMsgs: device disconnected");
         return poll_failed(collapse, "write_badch", "count", ChannelID, asked, Timeout,
                            ERR_INVALID_CHANNEL_ID, "PassThruWriteMsgs: bad channel");
     }
@@ -797,10 +850,7 @@ static long api_PassThruStartPeriodicMsg(unsigned long ChannelID,
                        "PassThruStartPeriodicMsg: NULL parameter");
     }
     dev_channel_t *pch = dev_channel_find(ChannelID);
-    if (!pch) {
-        return set_err(ERR_INVALID_CHANNEL_ID,
-                       "PassThruStartPeriodicMsg: bad channel");
-    }
+    if (!pch) return chan_err("PassThruStartPeriodicMsg", ChannelID);
     /* HDS's SRS keepalive starts a HONDA_DIAGH_PS (0x800B) message on the ISO9141
      * channel it opened for the same ECU.  Both run on firmware engine 0x9104,
      * so in vendor-compatible mode accept exactly that pair when the channel
@@ -856,6 +906,7 @@ static long api_PassThruStopPeriodicMsg(unsigned long ChannelID,
     if (rc < 0) {
         return xfer_err("PassThruStopPeriodicMsg");
     }
+    if (rc == ERR_INVALID_CHANNEL_ID) return chan_err("PassThruStopPeriodicMsg", ChannelID);
     return rc == STATUS_NOERROR
            ? STATUS_NOERROR
            : request_err(rc, "PassThruStopPeriodicMsg");
@@ -885,10 +936,7 @@ static long api_PassThruStartMsgFilter(unsigned long ChannelID,
      * copying it would overflow req even with otherwise valid input. */
     if (FilterType != J2534_FLOW_CONTROL_FILTER) pFlowControlMsg = NULL;
     dev_channel_t *fch = dev_channel_find(ChannelID);
-    if (!fch) {
-        return set_err(ERR_INVALID_CHANNEL_ID,
-                       "PassThruStartMsgFilter: bad channel");
-    }
+    if (!fch) return chan_err("PassThruStartMsgFilter", ChannelID);
     if (pMaskMsg->ProtocolID != fch->protocol ||
         pPatternMsg->ProtocolID != fch->protocol ||
         (pFlowControlMsg && pFlowControlMsg->ProtocolID != fch->protocol))
@@ -964,6 +1012,7 @@ static long api_PassThruStopMsgFilter(unsigned long ChannelID,
     if (rc < 0) {
         return xfer_err("PassThruStopMsgFilter");
     }
+    if (rc == ERR_INVALID_CHANNEL_ID) return chan_err("PassThruStopMsgFilter", ChannelID);
     return rc == STATUS_NOERROR
            ? STATUS_NOERROR
            : request_err(rc, "PassThruStopMsgFilter");
@@ -1081,7 +1130,7 @@ static long api_PassThruIoctl(unsigned long ChannelID, unsigned long IoctlID,
         if (dev_log_enabled() &&
             (IoctlID == J2534_IOCTL_SET_CONFIG || IoctlID == J2534_IOCTL_GET_CONFIG))
             log_rejected_config(ChannelID, IoctlID, pInput);
-        return set_err(ERR_INVALID_CHANNEL_ID, "PassThruIoctl: bad channel");
+        return chan_err("PassThruIoctl", ChannelID);
     }
     /* SET_CONFIG uses bytes 12..(12 + 8*n - 1), so 64 entries need 524 bytes. */
     uint8_t req[12 + 8 * 64], resp[8 * 64];
@@ -1409,23 +1458,28 @@ static long api_PassThruIoctl(unsigned long ChannelID, unsigned long IoctlID,
  * ReadMsgs deliberately stays outside it so a blocking read does not prevent
  * transmission or disconnect; its queue operations check a captured generation.
  * Error text has its own lock, also usable without an open device. */
-#define GUARDED_API(name, params, args) \
+#define GUARDED_SESSION_API(name, params, args, allow_lost) \
     long WINAPI name params { \
         dev_api_lock(); \
-        long rc = api_##name args; \
+        long rc = (!allow_lost && session_lost()) \
+                  ? set_err(ERR_DEVICE_NOT_CONNECTED, #name ": device disconnected") \
+                  : api_##name args; \
+        if (rc == ERR_DEVICE_NOT_CONNECTED && g_open && !dev_is_connected()) \
+            dev_session_mark_lost(); \
         dev_api_unlock(); \
         return rc; \
     }
+#define GUARDED_API(name, params, args) GUARDED_SESSION_API(name, params, args, false)
 
-GUARDED_API(PassThruOpen, (void *name, unsigned long *id), (name, id))
-GUARDED_API(PassThruClose, (unsigned long id), (id))
+GUARDED_SESSION_API(PassThruOpen, (void *name, unsigned long *id), (name, id), true)
+GUARDED_SESSION_API(PassThruClose, (unsigned long id), (id), true)
 GUARDED_API(PassThruConnect,
     (unsigned long id, unsigned long proto, unsigned long flags, unsigned long baud, unsigned long *channel),
     (id, proto, flags, baud, channel))
 GUARDED_API(PassThruDisconnect, (unsigned long channel), (channel))
-GUARDED_API(PassThruWriteMsgs,
+GUARDED_SESSION_API(PassThruWriteMsgs,
     (unsigned long channel, PASSTHRU_MSG *msg, unsigned long *count, unsigned long timeout),
-    (channel, msg, count, timeout))
+    (channel, msg, count, timeout), true)
 GUARDED_API(PassThruStartPeriodicMsg,
     (unsigned long channel, PASSTHRU_MSG *msg, unsigned long *id, unsigned long interval),
     (channel, msg, id, interval))
@@ -1442,6 +1496,7 @@ GUARDED_API(PassThruReadVersion,
 GUARDED_API(PassThruIoctl,
     (unsigned long channel, unsigned long id, void *input, void *output), (channel, id, input, output))
 #undef GUARDED_API
+#undef GUARDED_SESSION_API
 
 /* ---- DLL entry ---- */
 

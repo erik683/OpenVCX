@@ -66,7 +66,16 @@ void dev_disconnect(void);
  * in vcx_nano.ini, in which case it tears the port down fully. A failure on a
  * live link retains session ownership so cleanup can be retried. */
 long dev_session_close(void);
+/* False once the port is closed or the reader has declared the link dead. */
 bool dev_is_connected(void);
+/* An init IOCTL holds the lifecycle lock, so it must observe link failure
+ * before the handoff watcher can tear down the channel. */
+bool dev_link_dead(void);
+/* Session loss persists through physical teardown until PassThruClose. */
+bool dev_session_lost(void);
+void dev_session_mark_lost(void);
+void dev_session_clear_loss(void);
+bool dev_wait_init_rx(HANDLE rx_event, DWORD timeout_ms);
 
 /* Complete API mutations share the link lifecycle lock. Do not hold it while
  * waiting in ReadMsgs; use the channel snapshot/generation helpers instead. */
@@ -144,7 +153,7 @@ bool dev_log_verbose(void);
  *   collapsed [first..last]: <kind> rc=<code> ch=.. <n_label>=.. timeout=.. x<count>
  * when that thread logs anything else, the outcome changes, the run
  * reaches one second, or it goes quiet for a second.  Kinds: read_empty,
- * read_badch, write_badch.  n_label names the count
+ * read_badch, read_lost, write_badch, write_lost.  n_label names the count
  * field (want or count) so the line keeps the API entry line's wording.  The
  * GetLastError text is still set on every call. */
 bool dev_log_collapse(void);

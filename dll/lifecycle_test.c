@@ -21,7 +21,9 @@ static int failures, warm = 1;
 static long stop_result, add_result, enable_result, off_result, on_result;
 static bool device_slots[DEV_MAX_CHANNELS][VCX_FW_PERIODIC_SLOTS], rail_on;
 static int off_count, tx_fail;
+static long open_result;
 static HANDLE rx_attempted, rx_thread;
+static HANDLE init_sent;
 static bool inject_rx;
 static uint8_t periodic_wire[25], periodic_wire_chan;
 static int periodic_wire_len, periodic_enables, port_writes;
@@ -40,6 +42,7 @@ static DWORD WINAPI test_ini(LPCSTR section, LPCSTR key, LPCSTR fallback,
 static long config_test_xact(uint8_t op, uint8_t ch, const uint8_t *p, int n)
 {
     if (s_com == INVALID_HANDLE_VALUE) return -1;
+    if (op == VCX_OP_OPEN && open_result) return open_result;
     if (op == VCX_OP_PERIODIC_ADD) {
         CHECK(ch < DEV_MAX_CHANNELS && p[1] < VCX_FW_PERIODIC_SLOTS);
         if (n == 9) {
@@ -89,6 +92,7 @@ static BOOL WINAPI test_write(HANDLE port, LPCVOID bytes, DWORD n,
 {
     (void)port; (void)bytes; (void)overlapped;
     port_writes++;
+    if (init_sent) SetEvent(init_sent);
     if (inject_rx) {
         rx_thread = CreateThread(NULL, 0, receive_during_write, NULL, 0, NULL);
         CHECK(rx_thread != NULL);
@@ -116,6 +120,7 @@ static void reset_channel(void)
     stop_result = add_result = enable_result = off_result = on_result = 0;
     off_count = tx_fail = 0; inject_rx = false; warm = 1;
     periodic_wire_len = periodic_enables = 0;
+    dev_session_clear_loss();
     s_session_active = true; g_open = 1;
     CHECK(dev_channel_add(1, J2534_ISO15765) != NULL);
 }
@@ -453,6 +458,131 @@ static void rx_stamp_contract(void)
     CHECK(last == 0x100000000ull + 2401000000ull);
 }
 
+static long write_one(unsigned long ch)
+{
+    PASSTHRU_MSG msg = {0}; msg.ProtocolID = J2534_ISO15765;
+    msg.DataSize = 5; msg.Data[2] = 7; msg.Data[3] = 0xE0; msg.Data[4] = 0x22;
+    unsigned long count = 1;
+    return PassThruWriteMsgs(ch, &msg, &count, 0);
+}
+
+/* A physical loss latches the whole open session until Close. */
+static void link_loss_contract(void)
+{
+    PASSTHRU_MSG msgs[1], mask = {0}, pattern = {0};
+    unsigned long n, fid;
+    char version[256];
+    reset_channel();
+    dev_disconnect();
+    CHECK(dev_session_lost() && g_open);
+    n = 1; CHECK(PassThruReadMsgs(1, msgs, &n, 0) == ERR_DEVICE_NOT_CONNECTED && n == 0);
+    n = 1; CHECK(PassThruReadMsgs(2, msgs, &n, 50) == ERR_DEVICE_NOT_CONNECTED);
+    CHECK(write_one(1) == ERR_DEVICE_NOT_CONNECTED);
+    mask.ProtocolID = pattern.ProtocolID = J2534_ISO15765;
+    mask.DataSize = pattern.DataSize = 4;
+    CHECK(PassThruStartMsgFilter(1, J2534_PASS_FILTER, &mask, &pattern, NULL, &fid) ==
+          ERR_DEVICE_NOT_CONNECTED);
+    CHECK(PassThruStopMsgFilter(1, 1) == ERR_DEVICE_NOT_CONNECTED);
+    CHECK(PassThruReadVersion(1, version, version, version) == ERR_DEVICE_NOT_CONNECTED);
+    CHECK(PassThruDisconnect(1) == ERR_DEVICE_NOT_CONNECTED);
+    CHECK(PassThruOpen(NULL, &fid) == ERR_DEVICE_NOT_CONNECTED);
+    log_capture_begin();
+    for (int i = 0; i < 3; i++) { n = 1; PassThruReadMsgs(1, msgs, &n, 0); }
+    char *text = log_capture_end();
+    CHECK(text && strstr(text, "read_lost rc=8 ch=1 want=1 timeout=0 x3\n"));
+    free(text);
+    CHECK(PassThruClose(1) == ERR_DEVICE_NOT_CONNECTED && !g_open && !dev_session_lost());
+    n = 1; CHECK(PassThruReadMsgs(1, msgs, &n, 0) == ERR_INVALID_CHANNEL_ID);
+    reset_channel();
+    CHECK(PassThruClose(1) == 0 && !dev_session_lost());
+    /* A failed serial write alone is still a timeout, even when repeated. */
+    reset_channel(); tx_fail = 1;
+    for (int i = 0; i < 16; i++) CHECK(write_one(1) == ERR_TIMEOUT);
+    CHECK(!dev_session_lost());
+    tx_fail = 0;
+    CHECK(write_one(1) == 0);
+    dev_channels_clear();
+}
+
+static DWORD WINAPI lose_link_after_drain(LPVOID unused)
+{
+    (void)unused;
+    for (int i = 0; i < 200 && s_channels[0].count; i++) Sleep(10);
+    declare_link_dead();
+    SetEvent(s_channels[0].rx_event);
+    return 0;
+}
+
+/* Only a dead link latches the loss: a firmware OPEN refusal (0xFE) on a live
+ * link fails that Connect alone.  When the link drops during a read, frames
+ * already taken off the queue are delivered and the next call fails. */
+static void partial_loss_contract(void)
+{
+    reset_channel();
+    dev_channel_remove(1);
+    unsigned long ch = 0;
+    open_result = 0xFE;
+    CHECK(PassThruConnect(1, J2534_ISO15765, 0, 500000, &ch) == ERR_DEVICE_NOT_CONNECTED);
+    open_result = 0;
+    CHECK(!dev_session_lost() && g_open);
+    CHECK(PassThruConnect(1, J2534_ISO15765, 0, 500000, &ch) == 0 && ch == 1);
+    CHECK(write_one(1) == 0);
+
+    PASSTHRU_MSG msgs[3]; unsigned long n = 3;
+    PassThruReadMsgs(1, msgs, &n, 0);   /* drop the write's own echo */
+    CHECK(s_channels[0].count == 0);
+    uint8_t frame[15] = {0x80,0,0,0, 0,0,0,0, 0,5, 0,0,7,0xE8,0x62};
+    route_rx(0, frame, sizeof(frame), 0);
+    route_rx(0, frame, sizeof(frame), 0);
+    CHECK(s_channels[0].count == 2);
+    HANDLE loser = CreateThread(NULL, 0, lose_link_after_drain, NULL, 0, NULL);
+    CHECK(loser != NULL);
+    n = 3;
+    CHECK(PassThruReadMsgs(1, msgs, &n, 2000) == 0 && n == 2);
+    if (loser) { WaitForSingleObject(loser, INFINITE); CloseHandle(loser); }
+    n = 1; CHECK(PassThruReadMsgs(1, msgs, &n, 0) == ERR_DEVICE_NOT_CONNECTED && n == 0);
+    CHECK(PassThruClose(1) == ERR_DEVICE_NOT_CONNECTED && !g_open && !dev_session_lost());
+    dev_channels_clear();
+}
+
+static DWORD WINAPI init_without_reply(LPVOID arg)
+{
+    if (*(bool *)arg) {
+        uint8_t address = 0x33, keys[2];
+        SBYTE_ARRAY in = {1, &address}, out = {2, keys};
+        return PassThruIoctl(1, J2534_IOCTL_FIVE_BAUD_INIT, &in, &out);
+    }
+    PASSTHRU_MSG reply = {0};
+    return PassThruIoctl(1, J2534_IOCTL_FAST_INIT, NULL, &reply);
+}
+
+/* The watcher cannot acquire s_link until the IOCTL returns. */
+static void init_link_loss_contract(bool five_baud)
+{
+    reset_channel();
+    dev_channel_remove(1);
+    CHECK(dev_channel_add(1, J2534_ISO9141) != NULL);
+    s_fast_init_timeout_ms = 4000;
+    init_sent = CreateEvent(NULL, FALSE, FALSE, NULL);
+    CHECK(init_sent != NULL);
+    HANDLE worker = CreateThread(NULL, 0, init_without_reply, &five_baud, 0, NULL);
+    CHECK(worker != NULL);
+    if (worker) {
+        CHECK(WaitForSingleObject(init_sent, 2000) == WAIT_OBJECT_0);
+        EnterCriticalSection(&s_io);  /* let the init write finish first */
+        declare_link_dead();
+        LeaveCriticalSection(&s_io);
+        CHECK(WaitForSingleObject(worker, 1000) == WAIT_OBJECT_0);
+        WaitForSingleObject(worker, INFINITE);
+        DWORD result;
+        CHECK(GetExitCodeThread(worker, &result) && result == ERR_DEVICE_NOT_CONNECTED);
+        CloseHandle(worker);
+    }
+    CloseHandle(init_sent); init_sent = NULL;
+    s_fast_init_timeout_ms = 0;
+    dev_disconnect();
+}
+
 /* Device-level and refused requests say what actually decided them. */
 static void api_answers_contract(void)
 {
@@ -592,6 +722,10 @@ int main(void)
     stop_result = 0;
     CHECK(dev_request(PT_CMD_CONNECT, reconnect, sizeof(reconnect), connected, &connected_len, 4) == 0);
     CHECK(!device_slots[0][0] && !s_periodic[0].in_use);
+    link_loss_contract();
+    partial_loss_contract();
+    init_link_loss_contract(false);
+    init_link_loss_contract(true);
     api_answers_contract();
 
     /* Real thread contention: loopback -> TxDone -> ECU response. A write

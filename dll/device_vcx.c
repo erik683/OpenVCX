@@ -201,7 +201,9 @@ static bool        s_connect_busy;    /* last dev_connect failed: port held else
 static char        s_busy_port[16];
 static DWORD       s_last_open_err;   /* GetLastError from the last try_open_once */
 static bool        s_open_quiet;      /* inside the handoff poll: say it once, not 60x */
-static volatile LONG s_link_dead;     /* reader hit an unrecoverable read error */
+static volatile LONG s_link_dead;     /* fatal reader error */
+static HANDLE      s_link_dead_event;
+static volatile LONG s_session_lost;  /* latched until the application closes */
 static dev_channel_t s_channels[DEV_MAX_CHANNELS];
 static uint32_t    s_filter_seq[DEV_MAX_CHANNELS];
 static HANDLE      s_reader;
@@ -957,6 +959,7 @@ void dev_init(HINSTANCE dll_module)
         s_log_cs_ready = true;
     }
     s_resp_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+    s_link_dead_event = CreateEvent(NULL, TRUE, FALSE, NULL);
     s_cs_ready = true;
     memset(s_channels, 0, sizeof(s_channels));
     s_log_failed = false;
@@ -1111,6 +1114,7 @@ void dev_shutdown(void)
         DeleteCriticalSection(&s_per); DeleteCriticalSection(&s_resp_cs);
         DeleteCriticalSection(&s_license); DeleteCriticalSection(&s_link);
         if (s_resp_event) CloseHandle(s_resp_event);
+        if (s_link_dead_event) CloseHandle(s_link_dead_event);
         s_cs_ready = false;
         /* A caller can have observed logging enabled just before shutdown.
          * Keep this lock alive for the DLL lifetime so it can recheck the flag
@@ -1533,6 +1537,41 @@ static void handle_frame(const uint8_t *content, int clen, uint32_t stamp_us)
     }
 }
 
+static void declare_link_dead(void)
+{
+    InterlockedExchange(&s_link_dead, 1);
+    if (s_link_dead_event) SetEvent(s_link_dead_event);
+}
+
+bool dev_session_lost(void)
+{
+    return dev_link_dead() || InterlockedCompareExchange(&s_session_lost, 0, 0) != 0;
+}
+
+void dev_session_mark_lost(void)
+{
+    InterlockedExchange(&s_session_lost, 1);
+    if (s_link_dead_event) SetEvent(s_link_dead_event);
+}
+
+void dev_session_clear_loss(void)
+{
+    InterlockedExchange(&s_session_lost, 0);
+    if (s_link_dead_event && !dev_link_dead()) ResetEvent(s_link_dead_event);
+}
+
+bool dev_link_dead(void)
+{
+    return InterlockedCompareExchange(&s_link_dead, 0, 0) != 0;
+}
+
+bool dev_wait_init_rx(HANDLE rx_event, DWORD timeout_ms)
+{
+    HANDLE events[] = { rx_event, s_link_dead_event };
+    return WaitForMultipleObjects(s_link_dead_event ? 2 : 1, events, FALSE, timeout_ms)
+           == WAIT_OBJECT_0;
+}
+
 /* Block-read the port and stream-parse BB..BB frames. Reading in chunks (not a
  * byte per syscall) is essential: a live CAN bus floods RX events, and a slow
  * reader would let control-command replies drown / the OS buffer overflow. */
@@ -1573,7 +1612,7 @@ static DWORD WINAPI reader_proc(LPVOID arg)
                 dev_log("< RX READ FAILED err=%lu commerr=0x%lX (#%ld): the link "
                         "is gone; stopping the reader and dropping the port",
                         (unsigned long)gle, (unsigned long)ce, n);
-                InterlockedExchange(&s_link_dead, 1);
+                declare_link_dead();
                 break;
             }
             if (stat_verbose(n))
@@ -2346,12 +2385,11 @@ static DWORD WINAPI handoff_proc(LPVOID arg)
         /* Cheap peek before paying for s_link: the common tick, especially
          * once fully disconnected, has nothing to do. A stale read here just
          * costs one extra 100ms poll, never a missed release/dead-link. */
-        if (!InterlockedCompareExchange(&s_link_dead, 0, 0) && !s_release_evt)
+        if (!dev_link_dead() && !s_release_evt)
             continue;
         EnterCriticalSection(&s_link);
-        if (InterlockedCompareExchange(&s_link_dead, 0, 0) &&
-            s_com != INVALID_HANDLE_VALUE) {
-            dev_log("link declared dead by the reader; closing the port");
+        if (dev_link_dead() && s_com != INVALID_HANDLE_VALUE) {
+            dev_log("link declared dead; closing the port");
             dev_disconnect();
         }
         HANDLE e = s_release_evt;
@@ -2393,7 +2431,7 @@ static bool dev_connect_locked(char *err, size_t err_len)
          * it and fall through to a full rediscovery so a replug on a new COM
          * number still recovers. */
         DCB probe; memset(&probe, 0, sizeof(probe)); probe.DCBlength = sizeof(probe);
-        if (!InterlockedCompareExchange(&s_link_dead, 0, 0) && GetCommState(s_com, &probe))
+        if (!dev_link_dead() && GetCommState(s_com, &probe))
             return true;
         dev_log("warm COM handle is stale; rediscovering");
         dev_disconnect();
@@ -2463,6 +2501,7 @@ static bool dev_connect_locked(char *err, size_t err_len)
         return false;
     }
     /* start the reader thread now that the port is confirmed */
+    if (s_link_dead_event) ResetEvent(s_link_dead_event);
     InterlockedExchange(&s_link_dead, 0);
     InterlockedExchange(&s_reader_run, 1);
     s_reader = CreateThread(NULL, 0, reader_proc, NULL, 0, NULL);
@@ -2516,6 +2555,9 @@ void dev_disconnect(void)
     /* Stop advertising the port before closing it, so a process that opens the
      * event a moment from now does not signal a holder that no longer exists. */
     handoff_withdraw();
+    if (s_session_active) {
+        dev_session_mark_lost();
+    }
     s_session_active = false;
     if (s_com != INVALID_HANDLE_VALUE) {
         /* Final driver-side view of the link: overrun/framing/parity flags and
@@ -2556,6 +2598,7 @@ void dev_disconnect(void)
     s_have_license_key_prefix = false;
     s_have_devinfo = false;
     s_license_tick = 0;
+    if (s_link_dead_event) ResetEvent(s_link_dead_event);
     InterlockedExchange(&s_link_dead, 0);
     LeaveCriticalSection(&s_link);
 }
@@ -2633,7 +2676,7 @@ bool dev_is_connected(void)
      * dev_disconnect); an unlocked read here could observe a stale value
      * mid-teardown, since s_com isn't cleared until the end of dev_disconnect. */
     EnterCriticalSection(&s_link);
-    bool ok = (s_com != INVALID_HANDLE_VALUE);
+    bool ok = (s_com != INVALID_HANDLE_VALUE) && !dev_link_dead();
     LeaveCriticalSection(&s_link);
     return ok;
 }
@@ -3571,6 +3614,12 @@ void dev_five_baud_end(uint32_t wire_id, bool failed)
     if (wire_id == 0 || wire_id > DEV_MAX_CHANNELS) return;
     int ch = (int)wire_id - 1;
     EnterCriticalSection(&s_link);
+    /* No reader can return a control reply on a dead link. */
+    if (dev_link_dead()) {
+        s_five_baud_restore_us[ch] = 0;
+        LeaveCriticalSection(&s_link);
+        return;
+    }
     if (s_five_baud_restore_us[ch]) {
         if (push_param(ch, VCX_PID_ISO_TIDLE, s_five_baud_restore_us[ch]) != STATUS_NOERROR)
             dev_log("  five-baud: restoring the fast-init idle failed");
@@ -3664,7 +3713,7 @@ static void repeat_tick(DWORD now)
         dev_channel_t *c = chan_find_locked(ch + 1);
         if (!r->used || !r->active) continue;
         if (!c || c->generation != r->generation || s_com == INVALID_HANDLE_VALUE ||
-            InterlockedCompareExchange(&s_link_dead, 0, 0)) {
+            dev_session_lost()) {
             r->active = false; r->error = ERR_DEVICE_NOT_CONNECTED;
             repeat_set_awaiting_locked((uint8_t)ch, false); continue;
         }
@@ -3695,7 +3744,9 @@ static void repeat_tick(DWORD now)
         r->next = now + r->interval; /* no catch-up burst after a delay */
         repeat_set_awaiting_locked((uint8_t)ch, r->sent);
         if (rc != STATUS_NOERROR) {
-            r->active = false; r->error = rc < 0 ? ERR_DEVICE_NOT_CONNECTED : rc;
+            r->active = false;
+            r->error = rc < 0 ? (dev_session_lost() || s_com == INVALID_HANDLE_VALUE
+                                 ? ERR_DEVICE_NOT_CONNECTED : ERR_TIMEOUT) : rc;
         }
         if (resend) {
             LONG n = STAT_BUMP(repeat_no_reply);

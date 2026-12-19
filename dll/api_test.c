@@ -145,6 +145,7 @@ static void reset(uint32_t proto)
     dev_channel_add(1, proto);
     controls = writes = inits = delay_write = short_type = bad_open = 0;
     opens = 0; block_open = block_connect = block_read = false;
+    dev_session_clear_loss();
     g_open = 1; s_session_active = true;
     s_prog_maybe_on = false; s_prog_pin = 0;
     s_strict_validation = false;
@@ -319,7 +320,7 @@ static void repeat_behavior_test(void)
         CHECK(PassThruIoctl(1, 0x8004, &input, &id) == 0 && id != stale);
         CHECK(PassThruIoctl(1, 0x8006, &stale, NULL) == ERR_INVALID_MSG_ID && s_repeat[0].active);
         repeat_send_error = -1; repeat_due();
-        CHECK(PassThruIoctl(1, 0x8005, &id, &status) == ERR_DEVICE_NOT_CONNECTED);
+        CHECK(PassThruIoctl(1, 0x8005, &id, &status) == ERR_TIMEOUT);
         CHECK(!s_repeat[0].active && !s_repeat_awaiting[0]); repeat_send_error = 0;
         CHECK(PassThruIoctl(1, 0x8006, &id, NULL) == 0);
         input.condition = 0;
@@ -764,6 +765,7 @@ int main(void)
     uint8_t served[DEVINFO_LEN]; uint16_t served_len = 0xFFFF;
     CHECK(do_version(served, &served_len, sizeof(served)) == -1 && served_len == 0);
     char vers[3][80];
+    dev_session_clear_loss();
     g_open = 1;
     CHECK(PassThruReadVersion(1, vers[0], vers[1], vers[2]) == 0);
     CHECK(strcmp(vers[1], DLL_VERSION_FULL) == 0 && strcmp(vers[2], "04.04") == 0);
