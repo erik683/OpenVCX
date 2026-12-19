@@ -120,6 +120,113 @@ static void reset_channel(void)
     CHECK(dev_channel_add(1, J2534_ISO15765) != NULL);
 }
 
+/* ---- diagnostic log capture: the real logger, pointed at a scratch file ---- */
+static void log_capture_begin(void)
+{
+    char dir[MAX_PATH];
+    DWORD len = GetTempPathA(sizeof(dir), dir);
+    if (!len || len >= sizeof(dir) || !GetTempFileNameA(dir, "vcx", 0, s_logpath)) {
+        fprintf(stderr, "Cannot create temporary lifecycle log (error %lu)\n", GetLastError());
+        exit(1);
+    }
+    s_log_failed = false; s_log_level = 2;
+    InterlockedExchange(&s_logging, 1);
+}
+
+/* Stop logging and return the file's text (caller frees). */
+static char *log_capture_end(void)
+{
+    dev_log_runs_flush(0);
+    EnterCriticalSection(&s_log_cs);
+    InterlockedExchange(&s_logging, 0);
+    if (s_logf) { fclose(s_logf); s_logf = NULL; }
+    s_log_header_done = false;
+    LeaveCriticalSection(&s_log_cs);
+    FILE *f = fopen(s_logpath, "r");     /* text mode: the log is written with CRLF */
+    if (!f) { DeleteFileA(s_logpath); return NULL; }
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    char *text = calloc(1, (size_t)n + 1);
+    if (text) text[fread(text, 1, (size_t)n, f)] = 0;
+    fclose(f);
+    CHECK(DeleteFileA(s_logpath));
+    return text;
+}
+
+static int count_of(const char *text, const char *needle)
+{
+    int n = 0;
+    for (const char *p = text; (p = strstr(p, needle)) != NULL; p += strlen(needle)) n++;
+    return n;
+}
+
+static void push_rx(void)
+{
+    uint8_t bytes[5] = {0,0,7,0xE8,0x62};
+    EnterCriticalSection(&s_chan);
+    CHECK(chan_push_locked(&s_channels[0], 0, bytes, sizeof(bytes), 0) == CHAN_PUSH_OK);
+    LeaveCriticalSection(&s_chan);
+}
+
+static DWORD WINAPI empty_reads(LPVOID unused)
+{
+    (void)unused;
+    PASSTHRU_MSG m; unsigned long n;
+    for (int i = 0; i < 5; i++) { n = 1; PassThruReadMsgs(1, &m, &n, 0); }
+    return 0;
+}
+
+/* A host polling at line rate gets one log line per run of identical
+ * outcomes, per thread; GetLastError still describes each call. */
+static void log_collapse_contract(void)
+{
+    static PASSTHRU_MSG msgs[2];
+    char err[256];
+    unsigned long n;
+    reset_channel();
+    log_capture_begin();
+    for (int i = 0; i < 50; i++) {
+        n = 1;
+        CHECK(PassThruReadMsgs(1, msgs, &n, 0) == ERR_BUFFER_EMPTY && n == 0);
+    }
+    CHECK(PassThruGetLastError(err) == 0 && strstr(err, "no messages"));
+    for (int i = 0; i < 3; i++) {
+        n = 1;
+        CHECK(PassThruReadMsgs(9, msgs, &n, 0) == ERR_INVALID_CHANNEL_ID);
+    }
+    for (int i = 0; i < 2; i++) {
+        n = 1; msgs[0].ProtocolID = J2534_ISO15765; msgs[0].DataSize = 5;
+        CHECK(PassThruWriteMsgs(9, msgs, &n, 0) == ERR_INVALID_CHANNEL_ID);
+    }
+    HANDLE other = CreateThread(NULL, 0, empty_reads, NULL, 0, NULL);
+    CHECK(other && WaitForSingleObject(other, 2000) == WAIT_OBJECT_0);
+    if (other) CloseHandle(other);
+    push_rx();
+    n = 1;
+    CHECK(PassThruReadMsgs(1, msgs, &n, 0) == 0 && n == 1);
+    char *text = log_capture_end();
+    CHECK(text && strstr(text, "read_empty rc=16 ") && strstr(text, "want=1 timeout=0 x50\n"));
+    CHECK(text && strstr(text, "read_badch rc=2 ") && strstr(text, "ch=9 want=1 timeout=0 x3\n"));
+    CHECK(text && strstr(text, "write_badch rc=2 ") && strstr(text, "ch=9 count=1 timeout=0 x2\n"));
+    CHECK(text && strstr(text, "want=1 timeout=0 x5\n"));     /* the second thread's own run */
+    CHECK(text && count_of(text, "collapsed [") == 4);
+    CHECK(text && count_of(text, "error ") == 0);
+    CHECK(text && count_of(text, "PassThruReadMsgs -> ") == 1); /* the read that returned data */
+    /* The main thread's runs precede the successful read's entry line. */
+    CHECK(text && strstr(text, "x2\n") && strstr(text, "x2\n") < strstr(text, "PassThruReadMsgs -> "));
+    free(text);
+
+    /* log_collapse=0 keeps the per-call entry and error lines. */
+    s_log_collapse = false;
+    log_capture_begin();
+    for (int i = 0; i < 3; i++) { n = 1; PassThruReadMsgs(1, msgs, &n, 0); }
+    text = log_capture_end();
+    CHECK(text && count_of(text, "PassThruReadMsgs -> ") == 3);
+    CHECK(text && count_of(text, "error 16: ") == 3);
+    CHECK(text && count_of(text, "collapsed [") == 0);
+    free(text);
+    s_log_collapse = true;
+}
+
 static long filter(uint32_t kind, uint32_t *id)
 {
     uint8_t req[26] = {0}, resp[4] = {0}; uint16_t rn = 0;
@@ -346,13 +453,50 @@ static void rx_stamp_contract(void)
     CHECK(last == 0x100000000ull + 2401000000ull);
 }
 
+/* Device-level and refused requests say what actually decided them. */
+static void api_answers_contract(void)
+{
+    char err[256];
+    uint32_t id;
+    /* Return codes are J2534 errors regardless of where the failure occurred. */
+    reset_channel();
+    SCONFIG cfg[2] = {{J2534_CFG_LOOPBACK, 1}, {J2534_CFG_LOOPBACK, 7}};
+    SCONFIG_LIST list = {2, cfg};
+    CHECK(PassThruIoctl(1, J2534_IOCTL_SET_CONFIG, &list, NULL) == ERR_INVALID_IOCTL_VALUE);
+    CHECK(PassThruGetLastError(err) == 0 && strstr(err, "J2534 error"));
+    /* Keep the firmware status separate from the translated error. */
+    CHECK(start_periodic(&id) == 0);
+    stop_result = 0x96;
+    CHECK(PassThruStopPeriodicMsg(1, id) == ERR_FAILED);
+    CHECK(PassThruGetLastError(err) == 0 && strstr(err, "J2534 error 7"));
+    stop_result = 0;
+    CHECK(PassThruStopPeriodicMsg(1, id) == 0);
+    /* A SET_CONFIG for a channel that does not exist is logged before it is
+     * refused, so what the application meant to configure is on record. */
+    log_capture_begin();
+    CHECK(PassThruIoctl(0xFFFFFFFFu, J2534_IOCTL_SET_CONFIG, &list, NULL) ==
+          ERR_INVALID_CHANNEL_ID);
+    SCONFIG_LIST bad = {3, (SCONFIG *)(uintptr_t)0x10};   /* unreadable */
+    CHECK(PassThruIoctl(0xFFFFFFFFu, J2534_IOCTL_SET_CONFIG, &bad, NULL) ==
+          ERR_INVALID_CHANNEL_ID);
+    char *text = log_capture_end();
+    CHECK(text && strstr(text, "SET_CONFIG for ch=4294967295 (0xFFFFFFFF): 2 entries"));
+    CHECK(text && strstr(text, "param=0x03 value=1\n") && strstr(text, "param=0x03 value=7\n"));
+    CHECK(text && strstr(text, "): 3 entries at ") && strstr(text, "10, unreadable\n"));
+    free(text);
+    dev_channels_clear();
+}
+
 int main(void)
 {
+    /* dev_init opens the configured log immediately, before the first capture. */
+    if (_putenv("VCX_NANO_LOG=") != 0) return 1;
     dev_init(GetModuleHandle(NULL));
     rx_stamp_contract();
     periodic_wire_contract();
     kline_periodic_contract();
     refused_pin_contract();
+    log_collapse_contract();
     uint32_t id;
     for (uint32_t kind = J2534_PASS_FILTER; kind <= J2534_BLOCK_FILTER; kind++) {
         reset_channel();
@@ -448,6 +592,7 @@ int main(void)
     stop_result = 0;
     CHECK(dev_request(PT_CMD_CONNECT, reconnect, sizeof(reconnect), connected, &connected_len, 4) == 0);
     CHECK(!device_slots[0][0] && !s_periodic[0].in_use);
+    api_answers_contract();
 
     /* Real thread contention: loopback -> TxDone -> ECU response. A write
      * failure must release the lock and must not synthesize confirmations. */

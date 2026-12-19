@@ -249,6 +249,7 @@ int main(void)
     CHECK(ini_valid("kline_periodic", "idle") && ini_valid("kline_periodic", "FIXED") &&
           ini_valid("kline_periodic", "host"));
     CHECK(!ini_valid("kline_periodic", "auto") && !ini_valid("kline_periodic", "idle2"));
+    CHECK(ini_valid("log_collapse", "off") && !ini_valid("log_collapse", "2"));
     _putenv("VCX_NANO_PORT=COM17");
     _putenv("VCX_NANO_STRICT=1");
     _putenv("VCX_NANO_VOLTAGE_POLICY=compat");

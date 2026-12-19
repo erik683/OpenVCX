@@ -26,6 +26,7 @@ Replace the port and path with yours. The log folder must exist and be writable.
 | `log_level` | 2; use 1 to omit frequent API-entry messages. |
 | `hex_max` | 256 bytes per hex dump; 0 includes full frames. |
 | `rx_log_every` | Logs the first 64 frames, then every 256th; 1 includes every frame. |
+| `log_collapse` | 1 writes a run of identical empty or dead-channel reads/writes from one thread as one `collapsed [first..last]: ... x<count>` line, at least once a second; 0 logs every call. |
 | `keep_warm` | 1 keeps the serial connection for handoff between processes; 0 releases it on close. |
 | `repeat_reply_timeout_ms` | 300; range 50..5000. Repeat-message fallback timeout when no reply arrives. |
 | `fast_init_timeout_ms` | Omit to derive the FAST_INIT wait from channel timing. Optional fixed wait: 100..30000 ms. |

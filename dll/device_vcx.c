@@ -671,11 +671,16 @@ static FILE *log_file_locked(void)
  * read timed out?" is answerable from the log alone.  The thread id is what
  * separates the reader thread's frames from the calling application's, which a
  * single interleaved column cannot otherwise distinguish. */
-static void log_stamp_locked(FILE *f)
+static void log_stamp_tid_locked(FILE *f, DWORD tid)
 {
     SYSTEMTIME ts; GetLocalTime(&ts);
     fprintf(f, "[%02u:%02u:%02u.%03u t=%04lX] ", ts.wHour, ts.wMinute,
-            ts.wSecond, ts.wMilliseconds, (unsigned long)GetCurrentThreadId());
+            ts.wSecond, ts.wMilliseconds, (unsigned long)tid);
+}
+
+static void log_stamp_locked(FILE *f)
+{
+    log_stamp_tid_locked(f, GetCurrentThreadId());
 }
 
 /* Set by every buffered write, cleared by a flush: lets the reader commit a
@@ -683,12 +688,125 @@ static void log_stamp_locked(FILE *f)
 static volatile LONG s_log_dirty;
 static volatile DWORD s_log_flushed_at;
 
+/* ---- collapsed polling runs (see dev_log_repeat in device.h) ----
+ * One open run per polling thread.  Everything is guarded by s_log_cs, so a run
+ * is always written before that thread's next line and the file keeps each
+ * thread's order.  Times are FILETIME (UTC, 100 ns), shown as local time like
+ * every other stamp in the file. */
+#define LOG_RUN_SLOTS  8
+#define LOG_RUN_MAX_MS 1000u          /* an open run is written at least once a second */
+typedef struct {
+    DWORD tid;                        /* 0 = slot free */
+    const char *kind, *n_label;
+    long code;
+    unsigned long ch, n, timeout, count;
+    ULONGLONG first, last;
+} log_run_t;
+static log_run_t s_log_runs[LOG_RUN_SLOTS];
+static volatile LONG s_log_runs_used;  /* written under s_log_cs; read unlocked as a hint */
+static bool s_log_collapse = true;
+
+static ULONGLONG filetime_now(void)
+{
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    return ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+}
+
+static void format_local_ms(ULONGLONG t, char *out, size_t cap)
+{
+    FILETIME utc, local; SYSTEMTIME st;
+    utc.dwLowDateTime = (DWORD)t; utc.dwHighDateTime = (DWORD)(t >> 32);
+    if (FileTimeToLocalFileTime(&utc, &local) && FileTimeToSystemTime(&local, &st))
+        snprintf(out, cap, "%02u:%02u:%02u.%03u", st.wHour, st.wMinute, st.wSecond,
+                 st.wMilliseconds);
+    else
+        snprintf(out, cap, "??:??:??.???");
+}
+
+/* Write one run and free its slot.  Caller holds s_log_cs; f is the open log.
+ * The stamp carries the polling thread's id, not the writer's: a run can be
+ * written by the reader or the handoff watcher once its own thread goes quiet. */
+static void log_run_write_locked(FILE *f, log_run_t *r)
+{
+    char a[16], b[16];
+    format_local_ms(r->first, a, sizeof(a));
+    format_local_ms(r->last, b, sizeof(b));
+    log_stamp_tid_locked(f, r->tid);
+    fprintf(f, "collapsed [%s..%s]: %s rc=%ld ch=%lu %s=%lu timeout=%lu x%lu\n",
+            a, b, r->kind, r->code, r->ch, r->n_label, r->n, r->timeout, r->count);
+    r->tid = 0;
+    InterlockedDecrement(&s_log_runs_used);
+    InterlockedExchange(&s_log_dirty, 1);
+}
+
+static void log_runs_flush_thread_locked(FILE *f, DWORD tid)
+{
+    if (!InterlockedCompareExchange(&s_log_runs_used, 0, 0)) return;
+    for (int i = 0; i < LOG_RUN_SLOTS; i++)
+        if (s_log_runs[i].tid == tid) { log_run_write_locked(f, &s_log_runs[i]); return; }
+}
+
+bool dev_log_collapse(void) { return s_log_collapse; }
+
+void dev_log_repeat(const char *kind, long code, const char *n_label, unsigned long ch,
+                    unsigned long n, unsigned long timeout)
+{
+    if (!logging_enabled()) return;
+    DWORD tid = GetCurrentThreadId();
+    ULONGLONG now = filetime_now();
+    EnterCriticalSection(&s_log_cs);
+    FILE *f = logging_enabled() ? log_file_locked() : NULL;
+    if (f) {
+        log_run_t *r = NULL, *free_slot = NULL, *oldest = NULL;
+        for (int i = 0; i < LOG_RUN_SLOTS; i++) {
+            log_run_t *s = &s_log_runs[i];
+            if (s->tid == tid) { r = s; break; }
+            if (!s->tid) { if (!free_slot) free_slot = s; }
+            else if (!oldest || s->first < oldest->first) oldest = s;
+        }
+        if (r && (strcmp(r->kind, kind) || r->code != code ||
+                  strcmp(r->n_label, n_label) || r->ch != ch ||
+                  r->n != n || r->timeout != timeout ||
+                  now - r->first >= (ULONGLONG)LOG_RUN_MAX_MS * 10000u)) {
+            log_run_write_locked(f, r);
+            free_slot = r;
+            r = NULL;
+        }
+        if (!r) {
+            if (!free_slot) { log_run_write_locked(f, oldest); free_slot = oldest; }
+            r = free_slot;
+            r->tid = tid; r->kind = kind; r->code = code; r->n_label = n_label;
+            r->ch = ch; r->n = n; r->timeout = timeout;
+            r->count = 0; r->first = now;
+            InterlockedIncrement(&s_log_runs_used);
+        }
+        r->count++;
+        r->last = now;
+    }
+    LeaveCriticalSection(&s_log_cs);
+}
+
+void dev_log_runs_flush(DWORD max_age_ms)
+{
+    if (!logging_enabled() || !InterlockedCompareExchange(&s_log_runs_used, 0, 0)) return;
+    ULONGLONG now = filetime_now();
+    EnterCriticalSection(&s_log_cs);
+    FILE *f = logging_enabled() ? log_file_locked() : NULL;
+    for (int i = 0; f && i < LOG_RUN_SLOTS; i++)
+        if (s_log_runs[i].tid &&
+            now - s_log_runs[i].last >= (ULONGLONG)max_age_ms * 10000u)
+            log_run_write_locked(f, &s_log_runs[i]);
+    LeaveCriticalSection(&s_log_cs);
+}
+
 void dev_log(const char *fmt, ...)
 {
     if (!logging_enabled()) return;
     EnterCriticalSection(&s_log_cs);
     FILE *f = logging_enabled() ? log_file_locked() : NULL;
     if (f) {
+        log_runs_flush_thread_locked(f, GetCurrentThreadId());
         InterlockedExchange(&s_log_dirty, 1);
         log_stamp_locked(f);
         va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
@@ -705,6 +823,7 @@ void dev_log_hex(const uint8_t *p, int n, const char *fmt, ...)
     EnterCriticalSection(&s_log_cs);
     FILE *f = logging_enabled() ? log_file_locked() : NULL;
     if (f) {
+        log_runs_flush_thread_locked(f, GetCurrentThreadId());
         InterlockedExchange(&s_log_dirty, 1);
         log_stamp_locked(f);
         va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
@@ -754,6 +873,7 @@ static void log_flush_if_stale(DWORD max_age_ms)
 void dev_log_stats(const char *when)
 {
     if (!logging_enabled()) return;
+    dev_log_runs_flush(0);
     dev_log("transport stats (%s): rx_bytes=%ld frames=%ld msg_frames=%ld noise_bytes=%ld "
             "bad_csum=%ld runt=%ld bad_magic=%ld oversize=%ld short_msg=%ld "
             "len_clamped=%ld unknown_chan=%ld queue_full=%ld queue_alloc_failed=%ld "
@@ -848,6 +968,9 @@ void dev_init(HINSTANCE dll_module)
     if (ini_get("hex_max", v, sizeof(v))) s_hex_max = atoi(v);
     if (ini_get("log_level", v, sizeof(v))) s_log_level = atoi(v);
     if (ini_get("rx_log_every", v, sizeof(v))) s_rx_log_every = atoi(v);
+    s_log_collapse = true;
+    if (ini_get("log_collapse", v, sizeof(v)))
+        s_log_collapse = strcmp(v, "0") && _stricmp(v, "off") && _stricmp(v, "false");
     s_repeat_reply_timeout_ms = REPEAT_REPLY_TIMEOUT_MS;
     if (ini_get("repeat_reply_timeout_ms", v, sizeof(v)))
         s_repeat_reply_timeout_ms = (DWORD)atoi(v);
@@ -1422,6 +1545,7 @@ static DWORD WINAPI reader_proc(LPVOID arg)
     uint64_t last_stamp_us = host_us64();
     while (InterlockedCompareExchange(&s_reader_run, 1, 1)) {
         DWORD got = 0;
+        dev_log_runs_flush(LOG_RUN_MAX_MS);
         log_flush_if_stale(1000);
         if (!ReadFile(s_com, buf, sizeof(buf), &got, NULL)) {
             /* A failed read and an idle port used to take the same branch, so
@@ -2215,6 +2339,10 @@ static DWORD WINAPI handoff_proc(LPVOID arg)
             Sleep(PORT_HANDOFF_WATCH_MS);
             continue;
         }
+        /* A polling run whose caller went quiet (or whose link is gone, so the
+         * reader no longer ticks) still reaches the file within a second. */
+        dev_log_runs_flush(LOG_RUN_MAX_MS);
+        log_flush_if_stale(1000);
         /* Cheap peek before paying for s_link: the common tick, especially
          * once fully disconnected, has nothing to do. A stale read here just
          * costs one extra 100ms poll, never a missed release/dead-link. */

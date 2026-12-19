@@ -145,22 +145,45 @@ done:
     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
 }
 
-static long set_err(long code, const char *fmt, ...)
+static long set_err_v(bool log, long code, const char *fmt, va_list ap)
 {
     if (code != STATUS_NOERROR) {
         char detail[240];
-        va_list ap;
-        va_start(ap, fmt);
         vsnprintf(detail, sizeof(detail), fmt, ap);
-        va_end(ap);
         size_t n = strlen(detail);
         if (n >= sizeof(g_last_error)) n = sizeof(g_last_error) - 1;
         AcquireSRWLockExclusive(&g_error_lock);
         memcpy(g_last_error, detail, n);
         g_last_error[n] = 0;
         ReleaseSRWLockExclusive(&g_error_lock);
-        dev_log("error %ld: %s", code, detail);
+        if (log) dev_log("error %ld: %s", code, detail);
     }
+    return code;
+}
+
+static long set_err(long code, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    set_err_v(true, code, fmt, ap);
+    va_end(ap);
+    return code;
+}
+
+/* An outcome a polling host repeats at line rate (an empty non-blocking read,
+ * a read or write on a channel that is gone).  With log_collapse on, the call
+ * still sets the GetLastError text but is logged only as part of a collapsed
+ * run (dev_log_repeat); the caller has deferred its entry line, so a run of
+ * such calls costs one line.  With collapse off this is set_err. */
+static long poll_failed(bool collapse, const char *kind, const char *n_label,
+                        unsigned long ch, unsigned long n, unsigned long timeout,
+                        long code, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    set_err_v(!collapse, code, fmt, ap);
+    va_end(ap);
+    if (collapse) dev_log_repeat(kind, code, n_label, ch, n, timeout);
     return code;
 }
 
@@ -172,6 +195,13 @@ static long xfer_err(const char *call)
                        call);
     }
     return set_err(ERR_TIMEOUT, "%s: no response from device", call);
+}
+
+/* The backend translates device statuses into J2534 errors. Its transaction
+ * log contains the original firmware status, when a reply was received. */
+static long request_err(long rc, const char *what)
+{
+    return set_err(rc, "%s: J2534 error %ld", what, rc);
 }
 
 /* Log a message as the application sees it: RxStatus decides whether it is a
@@ -412,7 +442,7 @@ static long api_PassThruOpen(void *pName, unsigned long *pDeviceID)
     }
     if (rc != STATUS_NOERROR) {
         dev_disconnect();
-        return set_err(rc, "PassThruOpen: device returned %ld", rc);
+        return request_err(rc, "PassThruOpen");
     }
 
     uint8_t info[DEVINFO_LEN];
@@ -489,7 +519,7 @@ static long api_PassThruConnect(unsigned long DeviceID, unsigned long ProtocolID
         return xfer_err("PassThruConnect");
     }
     if (rc != STATUS_NOERROR) {
-        return set_err(rc, "PassThruConnect: device returned %ld", rc);
+        return request_err(rc, "PassThruConnect");
     }
     if (resp_len < 4) {
         return set_err(ERR_FAILED, "PassThruConnect: short response");
@@ -521,7 +551,7 @@ static long api_PassThruDisconnect(unsigned long ChannelID)
     }
     return rc == STATUS_NOERROR
            ? STATUS_NOERROR
-           : set_err(rc, "PassThruDisconnect: device returned %ld", rc);
+           : request_err(rc, "PassThruDisconnect");
 }
 
 /* ---- messages ---- */
@@ -533,18 +563,35 @@ long WINAPI PassThruReadMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
      * a non-blocking poll loop and a 100 ms blocking read produce the same
      * "<-" lines but are completely different behaviour to match against the
      * vendor DLL.  Level 2 (the default) keeps them; level 1 drops these two
-     * lines when a long capture needs to be smaller. */
-    if (dev_log_verbose())
-        dev_log("PassThruReadMsgs -> ch=%lu want=%lu timeout=%lu", ChannelID,
-                pNumMsgs ? *pNumMsgs : 0, Timeout);
+     * lines when a long capture needs to be smaller.
+     *
+     * With log_collapse on (the default) the entry line waits until the call
+     * is known not to be one of the repeating poll outcomes (an empty
+     * timeout-0 read, a dead channel): those are counted into one collapsed
+     * line instead.  A blocking read still logs its entry before it waits. */
+    unsigned long asked = pNumMsgs ? *pNumMsgs : 0;
+    bool collapse = dev_log_collapse();
+    bool entered = false;
+#define READ_ENTRY() do { \
+        if (!entered) { \
+            entered = true; \
+            if (dev_log_verbose()) \
+                dev_log("PassThruReadMsgs -> ch=%lu want=%lu timeout=%lu", ChannelID, \
+                        asked, Timeout); \
+        } \
+    } while (0)
+    if (!collapse) READ_ENTRY();
     if (!pMsg || !pNumMsgs) {
+        READ_ENTRY();
         return set_err(ERR_NULL_PARAMETER, "PassThruReadMsgs: NULL parameter");
     }
     dev_channel_snapshot_t snapshot;
     if (!dev_channel_snapshot(ChannelID, &snapshot)) {
         *pNumMsgs = 0;
-        return set_err(ERR_INVALID_CHANNEL_ID, "PassThruReadMsgs: bad channel");
+        return poll_failed(collapse, "read_badch", "want", ChannelID, asked, Timeout,
+                           ERR_INVALID_CHANNEL_ID, "PassThruReadMsgs: bad channel");
     }
+    if (Timeout) READ_ENTRY();
     unsigned long want = *pNumMsgs;
     unsigned long got = 0;
     DWORD start = GetTickCount();
@@ -560,10 +607,12 @@ long WINAPI PassThruReadMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
         HANDLE event = snapshot.rx_event;
         if (!dev_channel_pop_generation(ChannelID, snapshot.generation, &m, &event)) {
             *pNumMsgs = got;
+            READ_ENTRY();
             return set_err(ERR_INVALID_CHANNEL_ID,
                            "PassThruReadMsgs: channel disconnected");
         }
         if (m) {
+            READ_ENTRY();
             PASSTHRU_MSG *out = &pMsg[got++];
             memset(out, 0, sizeof(*out) - sizeof(out->Data));
             out->ProtocolID = snapshot.protocol;
@@ -590,6 +639,7 @@ long WINAPI PassThruReadMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
         if (wait == WAIT_TIMEOUT) break;
         if (wait != WAIT_OBJECT_0) {
             *pNumMsgs = got;
+            READ_ENTRY();
             return set_err(ERR_FAILED, "PassThruReadMsgs: receive wait failed");
         }
     }
@@ -602,9 +652,12 @@ long WINAPI PassThruReadMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
      * cleared.  Re-read the channel: the drain above may itself have crossed the
      * overflow point. */
     bool overflow = false;
-    if (!dev_channel_take_overflow(ChannelID, snapshot.generation, &overflow))
+    if (!dev_channel_take_overflow(ChannelID, snapshot.generation, &overflow)) {
+        READ_ENTRY();
         return set_err(ERR_INVALID_CHANNEL_ID, "PassThruReadMsgs: channel disconnected");
+    }
     if (overflow) {
+        READ_ENTRY();
         return set_err(ERR_BUFFER_OVERFLOW,
                        "PassThruReadMsgs: receive queue overflowed (delivered %lu)",
                        got);
@@ -617,6 +670,11 @@ long WINAPI PassThruReadMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
         return STATUS_NOERROR;
     }
     if (got == 0) {
+        if (Timeout == 0)
+            return poll_failed(collapse, "read_empty", "want", ChannelID, asked, Timeout,
+                               ERR_BUFFER_EMPTY, "PassThruReadMsgs: no messages "
+                               "(ch=%lu timeout=%lu after %lu ms)", ChannelID, Timeout,
+                               (unsigned long)(GetTickCount() - start));
         return set_err(ERR_BUFFER_EMPTY, "PassThruReadMsgs: no messages "
                        "(ch=%lu timeout=%lu after %lu ms)", ChannelID, Timeout,
                        (unsigned long)(GetTickCount() - start));
@@ -632,6 +690,7 @@ long WINAPI PassThruReadMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
     return set_err(ERR_TIMEOUT, "PassThruReadMsgs: %lu of %lu before timeout "
                    "(ch=%lu timeout=%lu after %lu ms)", got, want, ChannelID,
                    Timeout, (unsigned long)(GetTickCount() - start));
+#undef READ_ENTRY
 }
 
 static long api_PassThruWriteMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
@@ -640,19 +699,30 @@ static long api_PassThruWriteMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
     /* Without this line an application write and a periodic- or init-generated
      * one are indistinguishable in the log: both surface only as "> TXMSG"
      * from the transport.  Gated like PassThruReadMsgs's entry/exit lines:
-     * level 1 omits both high-frequency entry traces, level 2 keeps them. */
-    if (dev_log_verbose())
+     * level 1 omits both high-frequency entry traces, level 2 keeps them.
+     * With log_collapse on, a write to a dead channel is counted into a
+     * collapsed run instead (see PassThruReadMsgs). */
+    unsigned long asked = pNumMsgs ? *pNumMsgs : 0;
+    bool collapse = dev_log_collapse();
+    bool verbose = dev_log_verbose();
+    if (verbose && !collapse)
         dev_log("PassThruWriteMsgs -> ch=%lu count=%lu timeout=%lu", ChannelID,
-                pNumMsgs ? *pNumMsgs : 0, Timeout);
+                asked, Timeout);
     if (!pMsg || !pNumMsgs) {
+        if (verbose && collapse)
+            dev_log("PassThruWriteMsgs -> ch=%lu count=%lu timeout=%lu", ChannelID,
+                    asked, Timeout);
         return set_err(ERR_NULL_PARAMETER, "PassThruWriteMsgs: NULL parameter");
     }
     dev_channel_t *ch = dev_channel_find(ChannelID);
     if (!ch) {
         *pNumMsgs = 0;
-        return set_err(ERR_INVALID_CHANNEL_ID,
-                       "PassThruWriteMsgs: bad channel");
+        return poll_failed(collapse, "write_badch", "count", ChannelID, asked, Timeout,
+                           ERR_INVALID_CHANNEL_ID, "PassThruWriteMsgs: bad channel");
     }
+    if (verbose && collapse)
+        dev_log("PassThruWriteMsgs -> ch=%lu count=%lu timeout=%lu", ChannelID,
+                asked, Timeout);
     unsigned long want = *pNumMsgs;
     uint8_t *req = malloc(14 + 4128);
     if (!req) {
@@ -705,7 +775,7 @@ static long api_PassThruWriteMsgs(unsigned long ChannelID, PASSTHRU_MSG *pMsg,
         }
         if (wrc != STATUS_NOERROR) {
             *pNumMsgs = i;
-            rc = set_err(wrc, "PassThruWriteMsgs: device returned %ld", wrc);
+            rc = request_err(wrc, "PassThruWriteMsgs");
             break;
         }
     }
@@ -765,7 +835,7 @@ static long api_PassThruStartPeriodicMsg(unsigned long ChannelID,
         return xfer_err("PassThruStartPeriodicMsg");
     }
     if (rc != STATUS_NOERROR) {
-        return set_err(rc, "PassThruStartPeriodicMsg: device returned %ld", rc);
+        return request_err(rc, "PassThruStartPeriodicMsg");
     }
     if (resp_len != 4) return set_err(ERR_FAILED, "PassThruStartPeriodicMsg: malformed reply");
     *pMsgID = rd_u32(resp);
@@ -788,7 +858,7 @@ static long api_PassThruStopPeriodicMsg(unsigned long ChannelID,
     }
     return rc == STATUS_NOERROR
            ? STATUS_NOERROR
-           : set_err(rc, "PassThruStopPeriodicMsg: device returned %ld", rc);
+           : request_err(rc, "PassThruStopPeriodicMsg");
 }
 
 /* ---- filters ---- */
@@ -875,7 +945,7 @@ static long api_PassThruStartMsgFilter(unsigned long ChannelID,
         return xfer_err("PassThruStartMsgFilter");
     }
     if (rc != STATUS_NOERROR) {
-        return set_err(rc, "PassThruStartMsgFilter: device returned %ld", rc);
+        return request_err(rc, "PassThruStartMsgFilter");
     }
     if (resp_len != 4) return set_err(ERR_FAILED, "PassThruStartMsgFilter: malformed reply");
     *pFilterID = rd_u32(resp);
@@ -896,7 +966,7 @@ static long api_PassThruStopMsgFilter(unsigned long ChannelID,
     }
     return rc == STATUS_NOERROR
            ? STATUS_NOERROR
-           : set_err(rc, "PassThruStopMsgFilter: device returned %ld", rc);
+           : request_err(rc, "PassThruStopMsgFilter");
 }
 
 /* ---- misc ---- */
@@ -929,7 +999,7 @@ static long api_PassThruSetProgrammingVoltage(unsigned long DeviceID,
     }
     return rc == STATUS_NOERROR
            ? STATUS_NOERROR
-           : set_err(rc, "PassThruSetProgrammingVoltage: device returned %ld", rc);
+           : request_err(rc, "PassThruSetProgrammingVoltage");
 }
 
 static long api_PassThruReadVersion(unsigned long DeviceID,
@@ -963,6 +1033,39 @@ long WINAPI PassThruGetLastError(char *pErrorDescription)
     return STATUS_NOERROR;
 }
 
+/* Log a GET/SET_CONFIG list the call is about to refuse.  Read through
+ * ReadProcessMemory: the list has not been validated, and a bad pointer must
+ * cost a log line, not the host process. */
+static void log_rejected_config(unsigned long ch, unsigned long id, const void *input)
+{
+    const char *what = id == J2534_IOCTL_SET_CONFIG ? "SET_CONFIG" : "GET_CONFIG";
+    SCONFIG_LIST list;
+    SIZE_T got = 0;
+    if (!input || !ReadProcessMemory(GetCurrentProcess(), input, &list, sizeof(list), &got) ||
+        got != sizeof(list)) {
+        dev_log("  %s for ch=%lu (0x%lX): list unreadable (%p)", what, ch, ch, input);
+        return;
+    }
+    unsigned long n = list.NumOfParams, shown = n > 64 ? 64 : n;
+    SCONFIG items[64];
+    if (shown && (!list.ConfigPtr ||
+                  !ReadProcessMemory(GetCurrentProcess(), list.ConfigPtr, items,
+                                     shown * sizeof(SCONFIG), &got) ||
+                  got != shown * sizeof(SCONFIG))) {
+        dev_log("  %s for ch=%lu (0x%lX): %lu entries at %p, unreadable", what, ch, ch,
+                n, (void *)list.ConfigPtr);
+        return;
+    }
+    dev_log("  %s for ch=%lu (0x%lX): %lu entr%s%s", what, ch, ch, n, n == 1 ? "y" : "ies",
+            n > shown ? " (first 64 shown)" : "");
+    for (unsigned long i = 0; i < shown; i++) {
+        if (id == J2534_IOCTL_SET_CONFIG)
+            dev_log("    param=0x%02lX value=%lu", items[i].Parameter, items[i].Value);
+        else
+            dev_log("    param=0x%02lX", items[i].Parameter);
+    }
+}
+
 static long api_PassThruIoctl(unsigned long ChannelID, unsigned long IoctlID,
                           void *pInput, void *pOutput)
 {
@@ -972,6 +1075,12 @@ static long api_PassThruIoctl(unsigned long ChannelID, unsigned long IoctlID,
         if (ChannelID != DEVICE_ID)
             return set_err(ERR_INVALID_DEVICE_ID, "PassThruIoctl: bad device id");
     } else if (!dev_channel_find(ChannelID)) {
+        /* What the application meant to configure is as much of the record as
+         * the refusal: a SET_CONFIG on an ID such as 0xFFFFFFFF was otherwise
+         * rejected with its parameters unseen. */
+        if (dev_log_enabled() &&
+            (IoctlID == J2534_IOCTL_SET_CONFIG || IoctlID == J2534_IOCTL_GET_CONFIG))
+            log_rejected_config(ChannelID, IoctlID, pInput);
         return set_err(ERR_INVALID_CHANNEL_ID, "PassThruIoctl: bad channel");
     }
     /* SET_CONFIG uses bytes 12..(12 + 8*n - 1), so 64 entries need 524 bytes. */
@@ -1072,7 +1181,7 @@ static long api_PassThruIoctl(unsigned long ChannelID, unsigned long IoctlID,
         if (rc != STATUS_NOERROR) {
             dev_five_baud_end(ChannelID, false);
             if (rc < 0) return xfer_err("FIVE_BAUD_INIT");
-            return set_err(rc, "FIVE_BAUD_INIT: device returned %ld", rc);
+            return request_err(rc, "FIVE_BAUD_INIT");
         }
         DWORD timeout = five_baud_timeout(worst_ms);
         dev_log("  FIVE_BAUD_INIT: waiting up to %lu ms (firmware worst case %lu ms)",
@@ -1133,7 +1242,7 @@ static long api_PassThruIoctl(unsigned long ChannelID, unsigned long IoctlID,
         uint32_t sent_at_us = dev_host_us();
         long rc = send_uart_init(ChannelID, 0x04, input ? input->Data : NULL, pdu_len);
         if (rc < 0) return xfer_err("FAST_INIT");
-        if (rc != STATUS_NOERROR) return set_err(rc, "FAST_INIT: device returned %ld", rc);
+        if (rc != STATUS_NOERROR) return request_err(rc, "FAST_INIT");
         if (!output) return STATUS_NOERROR;
         dev_log("  FAST_INIT: waiting up to %lu ms (no reply possible before %lu ms)",
                 (unsigned long)wait_ms, (unsigned long)min_reply_ms);
@@ -1172,7 +1281,7 @@ static long api_PassThruIoctl(unsigned long ChannelID, unsigned long IoctlID,
             return xfer_err("PassThruIoctl");
         }
         if (rc != STATUS_NOERROR) {
-            return set_err(rc, "GET_CONFIG: device returned %ld", rc);
+            return request_err(rc, "GET_CONFIG");
         }
         if (resp_len != list->NumOfParams * 8)
             return set_err(ERR_FAILED, "GET_CONFIG: malformed reply");
@@ -1214,7 +1323,7 @@ static long api_PassThruIoctl(unsigned long ChannelID, unsigned long IoctlID,
             return xfer_err("PassThruIoctl");
         }
         if (rc != STATUS_NOERROR) {
-            return set_err(rc, "READ_VBATT: device returned %ld", rc);
+            return request_err(rc, "READ_VBATT");
         }
         if (resp_len != 4) return set_err(ERR_FAILED, "READ_VBATT: malformed reply");
         *(unsigned long *)pOutput = rd_u32(resp);
@@ -1231,7 +1340,7 @@ static long api_PassThruIoctl(unsigned long ChannelID, unsigned long IoctlID,
             return xfer_err("PassThruIoctl");
         }
         if (rc != STATUS_NOERROR) {
-            return set_err(rc, "READ_PROG_VOLTAGE: device returned %ld", rc);
+            return request_err(rc, "READ_PROG_VOLTAGE");
         }
         if (resp_len != 4) return set_err(ERR_FAILED, "READ_PROG_VOLTAGE: malformed reply");
         *(unsigned long *)pOutput = rd_u32(resp);
@@ -1292,7 +1401,7 @@ static long api_PassThruIoctl(unsigned long ChannelID, unsigned long IoctlID,
     }
     return rc == STATUS_NOERROR
            ? STATUS_NOERROR
-           : set_err(rc, "PassThruIoctl: device returned %ld", rc);
+           : request_err(rc, "PassThruIoctl");
 }
 
 /* Validation, device transactions and channel registration are one mutation.

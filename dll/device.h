@@ -136,6 +136,23 @@ void dev_log_flush(void);
  * log_level=<n> in vcx_nano.ini. */
 bool dev_log_verbose(void);
 
+/* Repeated identical poll outcomes (log_collapse=1, the default).  Some hosts
+ * poll PassThruReadMsgs with timeout 0 tens of thousands of times a second; an
+ * entry line and an error line for each empty or dead-channel call buried
+ * everything else in the log.  dev_log_repeat counts one such call per thread,
+ * and the run is written as a single line, stamped with that thread's id,
+ *   collapsed [first..last]: <kind> rc=<code> ch=.. <n_label>=.. timeout=.. x<count>
+ * when that thread logs anything else, the outcome changes, the run
+ * reaches one second, or it goes quiet for a second.  Kinds: read_empty,
+ * read_badch, write_badch.  n_label names the count
+ * field (want or count) so the line keeps the API entry line's wording.  The
+ * GetLastError text is still set on every call. */
+bool dev_log_collapse(void);
+void dev_log_repeat(const char *kind, long code, const char *n_label, unsigned long ch,
+                    unsigned long n, unsigned long timeout);
+/* Write every pending run whose last call is at least max_age_ms old (0: all). */
+void dev_log_runs_flush(DWORD max_age_ms);
+
 /* Running totals of everything the transport dropped or failed on. Emitted at
  * session teardown and callable on demand. */
 void dev_log_stats(const char *when);
